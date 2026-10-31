@@ -2,7 +2,7 @@ import { registerSettingsFeed } from "./server/settings-feed/index";
 import { contributeAgentTools } from "./server/native-tools";
 import { displayFeed, displayPreferences } from "./shared/display";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { buildCensus, clearCensusCaches } from "./server/census";
+import { buildCensus, clearCensusCaches, setHideHelperAgents } from "./server/census";
 import { getIndexStatus, stopIndexer } from "./server/indexer";
 import { abortAllSearches, runSearch } from "./server/search";
 import { clearTranscriptCaches } from "./server/transcripts";
@@ -14,7 +14,18 @@ import { restoreArchivedAgent } from "./server/restore-agent";
 
 export default function contribute(server: PluginServerContext) {
   const removeTools = contributeAgentTools(server);
-  const stopDisplayFeed = registerSettingsFeed(server, displayFeed, server.registerSettings(displayPreferences));
+  const settings = server.registerSettings(displayPreferences);
+  const stopDisplayFeed = registerSettingsFeed(server, displayFeed, settings);
+  const applySettings = (state: Awaited<ReturnType<typeof settings.read>>) => {
+    if (state.status === "ready") setHideHelperAgents(state.values.hideHelperAgents);
+  };
+  // A change pushed while the first read is in flight is newer than what that read returns.
+  let pushed = false;
+  const removeSettingsListener = settings.subscribe((state) => {
+    pushed = true;
+    applySettings(state);
+  });
+  void settings.read().then((state) => { if (!pushed) applySettings(state); }, () => undefined);
   server.handle(hostIdentity, async () => ({ serverId: await serverId(), protocol: 1 as const }));
   server.handle(restoreAgent, async ({ agentId }, { paseo }) => {
     await restoreArchivedAgent(agentId, paseo);
@@ -33,6 +44,7 @@ export default function contribute(server: PluginServerContext) {
   return async () => {
     stopDisplayFeed();
     removeTools();
+    removeSettingsListener();
     abortAllSearches();
     await stopIndexer();
     clearCensusCaches();
