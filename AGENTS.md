@@ -18,7 +18,7 @@ Paseo 0.14.0 or newer. This is a trusted plugin with independent client and serv
 - The grep and FTS5 engines, their limits, batching and the index schema are behaviour, not presentation: UI work must not change them. Presentation-only clean-up (for example Codex's JSON envelope around shell output) belongs in `shared/snippet-text.ts`, not in `server/snippets.ts`, whose classifier also feeds the index.
 - Search every selected session in bounded batches. Do not silently restore the old 2,000-session cutoff.
 - Session records may have a null persistence value; include them as unavailable rather than dropping them from history.
-- Build the optional SQLite index only when ranked search requests it. Literal search requires no index.
+- Build the optional SQLite index only when ranked search requests it. Plain-word queries ask for ranked search under either sort (the sort only orders: `matchSettings` and `ranksByScore` in `shared/`); regex and Match case grep and require no index.
 - Release intervals, registrations, subprocesses, and the SQLite handle during cleanup. Never restart the Paseo daemon to load changes; reload only this plugin.
 - Verify with `npm ci`, `npm run verify`, `npm pack --dry-run`, a plugin reload, RPC probes, and desktop/mobile UI checks (1440 and 390, light and dark, two hosts, plus an offline host, a host without the plugin and a failing search). The tests must use isolated provider and Paseo data directories.
 

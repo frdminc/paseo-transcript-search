@@ -26,11 +26,12 @@ paseo plugin install paseo-transcript-search
 
 Open **Transcript Search** from the sidebar, choose **Search all session transcripts** from ⌘K / Ctrl+K, or type `/recall webhook retries` in any session, and start typing.
 
-- **Results are sessions**, newest first and grouped by day, each with up to three matching lines and every occurrence marked. Each one names its host. **Sort: Best match** ranks them by relevance instead.
+- **Words match in any order.** A session matches when it has every word you typed, in any order and any letter case, with the last word also matching as a prefix while you type. If no session has them all, sessions with any of the words are shown, and the status line says so.
+- **Results are sessions**, each with up to three matching lines and every occurrence marked. Each one names its host. **Sort** only orders them: **Best match**, the default, ranks them by relevance; **Newest first** groups the same sessions by day. While you browse without a search, sessions are always newest first.
 - **Read before you open.** Select a line and the preview shows it in its conversation: how the session started, the turns around it, tool calls as one line. On a phone it opens as a sheet.
 - **Keyboard first.** ↑ and ↓ walk the matching lines across sessions and the preview follows, Enter opens the session on its host, Esc clears the search, `/` jumps back to the field. A double click opens too.
 - **Archived sessions ask first.** Opening one offers **Restore and open**, and says that the conversation itself is unchanged.
-- **Filters**: host, project, provider, label, date and status (active or archived). **Aa** matches case and **.\*** takes a regular expression, both inside the field.
+- **Filters**: host, project, provider, label, date and status (active or archived). Inside the field, **Aa** matches case and **.\*** takes a regular expression. Both search for the exact text, so `webhook retry` must appear as written. Best match ranks by the index, which ignores case, so **Aa** is off under Best match, and choosing Best match turns off **.\***.
 - **Recent searches** wait under an empty field. They stay on this device.
 
 ![Typing idempotency, walking the matches with the arrow keys while the preview follows, then searching duplicate webhook and pressing Enter on the archived session it finds: the Restore this session? dialog](docs/media/transcript-search-flow.gif)
@@ -64,7 +65,7 @@ On a phone the filters scroll in one row and the preview opens as a sheet with t
 
 ## How it works
 
-Transcripts stay on their own hosts; only matching lines and short excerpts reach the app. Literal and regex search use the host's `grep` (Windows hosts need one, such as Git for Windows'). Best match uses a SQLite FTS5 index built the first time you ask for it, and answers with `grep` until the index is ready. Large histories are searched in batches of 2,000 sessions; timeouts and output limits are reported as incomplete results, never silently dropped. Excerpts are read from the transcript a few turns at a time, skipping lines too large to parse.
+Transcripts stay on their own hosts; only matching lines and short excerpts reach the app. Word searches, under either sort, use a SQLite FTS5 index built the first time you search. Until it is ready, or on a host without SQLite, the host's `grep` answers for the exact phrase instead, the status line says so, and results stay newest first. Case-sensitive and regex searches always use `grep` (Windows hosts need one, such as Git for Windows'), need no index and are listed newest first. When some hosts answer from the index and others from `grep`, the scores can't be compared, so the list stays newest first. Large histories are searched in batches of 2,000 sessions; timeouts and output limits are reported as incomplete results, never silently dropped. Excerpts are read from the transcript a few turns at a time, skipping lines too large to parse.
 
 OpenCode keeps its sessions in a SQLite database rather than transcript files, so each OpenCode session is exported to a JSONL file when its history is loaded, read from either OpenCode's current tables or its legacy ones. Every search checks the export against the session's stored rows and rebuilds it when anything changed, edits included; the export keeps the prompts, the assistant's replies and tool calls with their output, and leaves out reasoning and injected context.
 

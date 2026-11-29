@@ -1,9 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentMatch } from "../shared/contracts";
-import type { HighlightQuery } from "../shared/highlight";
 import { sourceKey } from "../shared/host-model";
-import { EMPTY_FILTERS, type HistoryFilters, countByLabel, countByProject, countByProvider, passesStaticFilters, projectLabel, providerLabel, searchMode, visibleAgents } from "../shared/model";
-import { type Cursor, buildResults, cursorsOf, groupResults, reconcileCursor } from "../shared/results";
+import { EMPTY_FILTERS, type HistoryFilters, countByLabel, countByProject, countByProvider, matchSettings, passesStaticFilters, projectLabel, providerLabel, requestedEngine, visibleAgents } from "../shared/model";
+import { type Cursor, type ShownAnswer, buildResults, cursorsOf, describeAnswer, groupResults, highlightFor, ranksByScore, reconcileCursor } from "../shared/results";
 import type { DropdownOption } from "./dropdown";
 import { SNIPPETS_SHOWN } from "./results";
 import { useHistory } from "./use-history";
@@ -19,8 +17,6 @@ const persisted: { filters: HistoryFilters; hostIds: ReadonlySet<string>; cursor
   hostIds: new Set(),
   cursor: null,
 };
-
-interface Shown { query: string; highlight: HighlightQuery; matches: ReadonlyMap<string, AgentMatch>; ranked: boolean }
 
 /** Everything the search screen derives from the hosts, the filters and the answers. */
 export function useSearchState(initialQuery: string | undefined, nowMs: number) {
@@ -57,25 +53,31 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   const agentIds = useMemo(() => inScope.flatMap((row) => visibleAgents(row, filters).filter((agent) => agent.transcript.searchable).map((agent) => agent.id)), [inScope, filters]);
   const unsearchable = scopeSessions - agentIds.length;
 
-  const mode = searchMode(filters);
+  // Matching (index, or grep for regex and Match case) and the sort are separate; see matchSettings.
+  const match = matchSettings(filters);
   const searchHosts = useMemo(() => history.successfulHosts.filter((host) => hostScope(host.serverId)), [history.successfulHosts, hostScope]);
-  const search = useHistorySearch(searchHosts, { query: filters.query, mode, regex: filters.regex, caseSensitive: filters.caseSensitive, agentIds });
-  const indexNote = useIndexStatus(searchHosts, searchable && mode === "ranked");
+  const search = useHistorySearch(searchHosts, { query: filters.query, mode: match.mode, regex: match.regex, caseSensitive: match.caseSensitive, agentIds });
+  const indexNote = useIndexStatus(searchHosts, searchable && match.mode === "ranked");
 
   // While a new search runs, the last answer stays up (dimmed) instead of the list emptying per keystroke.
   const answered = searchable && !search.waiting && search.matches !== null && search.searchedQuery === filters.query;
-  const last = useRef<Shown | null>(null);
+  const last = useRef<ShownAnswer | null>(null);
   if (answered && search.matches) {
-    last.current = { query: filters.query, highlight: { query: filters.query, regex: filters.regex, caseSensitive: filters.caseSensitive, ranked: mode === "ranked" }, matches: search.matches, ranked: search.result?.mode === "ranked" };
+    last.current = describeAnswer(filters, { matches: search.matches, mode: search.result?.mode, hostModes: search.hostModes });
   }
   if (!searchable) last.current = null;
   const stale = searchable && !answered && last.current !== null;
-  const shown: Shown | null = answered ? last.current : stale ? last.current : null;
+  const shown: ShownAnswer | null = answered ? last.current : stale ? last.current : null;
   const shownFilters = shown ? { ...effective, query: shown.query } : effective;
+  // The sort applies at once to what is on screen, as far as that answer's scores allow.
+  const ranked = ranksByScore(filters, shown);
+  // Lines and names are matched the way each host's shown answer was, even while the next search runs.
+  const requested = useMemo(() => (searchable ? { query: filters.query, ...requestedEngine(filters) } : null), [searchable, filters]);
+  const highlightOf = useCallback((hostId: string) => (shown ? highlightFor(shown, hostId) : requested), [shown, requested]);
 
-  const results = useMemo(() => buildResults(rows, shownFilters, { nowMs, matches: shown?.matches ?? (searchable ? new Map() : null), ranked: shown?.ranked ?? false, hostIds })
-    .filter((result) => result.match !== null || !search.failedAgentIds.has(result.key) || !searchable), [rows, shownFilters.query, filters, nowMs, shown, hostIds, searchable, search.failedAgentIds]);
-  const groups = useMemo(() => groupResults(results, nowMs, shown?.ranked ?? false), [results, nowMs, shown?.ranked]);
+  const results = useMemo(() => buildResults(rows, shownFilters, { nowMs, matches: shown?.matches ?? (searchable ? new Map() : null), ranked, engineFor: shown ? (hostId) => highlightFor(shown, hostId) : undefined, hostIds })
+    .filter((result) => result.match !== null || !search.failedAgentIds.has(result.key) || !searchable), [rows, shownFilters.query, filters, nowMs, shown, hostIds, searchable, search.failedAgentIds, ranked]);
+  const groups = useMemo(() => groupResults(results, nowMs, ranked), [results, nowMs, ranked]);
   const cursors = useMemo(() => cursorsOf(groups, SNIPPETS_SHOWN), [groups]);
   const current = reconcileCursor(cursors, cursor);
   const selected = current ? results.find((result) => result.key === current.key) ?? null : null;
@@ -84,7 +86,8 @@ export function useSearchState(initialQuery: string | undefined, nowMs: number) 
   return {
     filters, setFilters, hostIds, setHostIds, cursor: current, setCursor, history, options,
     searchable, search, indexNote, results, groups, cursors, selected, stale,
-    highlight: shown?.highlight ?? (searchable ? { query: filters.query, regex: filters.regex, caseSensitive: filters.caseSensitive, ranked: mode === "ranked" } : null),
+    /** How to mark a result's lines: the way its host matched them. */
+    highlightFor: highlightOf,
     shownQuery: shown?.query ?? null, scopeSessions, searchableSessions: agentIds.length, unsearchable, regexError,
     scopeHostLabels: searchHosts.map((host) => host.label),
     reset: () => { setFilters(EMPTY_FILTERS); setHostIds(new Set()); },

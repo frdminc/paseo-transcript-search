@@ -1,7 +1,7 @@
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { forwardRef, useMemo, useState } from "react";
 import { Platform, ScrollView, TextInput, View, type NativeSyntheticEvent, type TextInputKeyPressEventData } from "react-native";
-import { ARCHIVED_MODES, type ArchivedMode, type HistoryFilters, PERIOD_MODES, PERIOD_MODE_LABELS, type PeriodMode } from "../shared/model";
+import { ARCHIVED_MODES, type ArchivedMode, type HistoryFilters, PERIOD_MODES, PERIOD_MODE_LABELS, type PeriodMode, sortsByRelevance } from "../shared/model";
 import { Dropdown, type DropdownOption } from "./dropdown";
 import { IconButton, type Theme } from "./kit";
 import { Spinner } from "./motion";
@@ -18,7 +18,7 @@ export interface SearchFieldProps {
   onKey(key: SearchKey): boolean;
   regex: boolean;
   caseSensitive: boolean;
-  /** Best match ignores letter case. */
+  /** Best match ranks by the index, which ignores letter case; Match case greps under Newest first. */
   caseDisabled: boolean;
   onToggleRegex(): void;
   onToggleCase(): void;
@@ -95,7 +95,7 @@ function summarize(selected: ReadonlySet<string>, names: ReadonlyMap<string, str
 /** Narrowing filters on the left, sort on the right; one scrolling row on a phone. */
 export function FilterRow({ filters, onChange, hosts, hostIds, onHosts, providers, projects, labels, theme, compact, scroll = compact }: FilterRowProps) {
   const names = useMemo(() => new Map([...hosts, ...providers, ...projects, ...labels].map((option) => [option.id, option.label])), [hosts, providers, projects, labels]);
-  const ranked = filters.ranked && !filters.regex;
+  const ranked = sortsByRelevance(filters);
   const common = { theme, compact };
   const items = <>
     {hosts.length > 1 ? <Dropdown {...common} label="Host" icon="Server" summary={summarize(hostIds, names)} options={hosts} selected={hostIds} multi onToggle={(id) => onHosts(toggled(hostIds, id))} onClear={() => onHosts(new Set())} /> : null}

@@ -146,7 +146,6 @@ export const SUGGESTION_LABELS: Record<Suggestion, { title: string; icon: string
   "include-archived": { title: "Include archived", icon: "Archive" },
   "ignore-case": { title: "Ignore case", icon: "CaseSensitive" },
   literal: { title: "Search as plain text", icon: "Type" },
-  newest: { title: "Newest first", icon: "ArrowDownWideNarrow" },
 };
 
 /** First-run state for a host list with nothing on it yet. */

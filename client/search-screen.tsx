@@ -2,7 +2,7 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Modal } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FlatList, Text, type TextInput, View } from "react-native";
-import { pluralize } from "../shared/model";
+import { pluralize, sortsByRelevance } from "../shared/model";
 import { type Cursor, type SessionResult, activeFilterCount, moveCursor, noResultSuggestions } from "../shared/results";
 import { Button, GroupLabel, IconButton, text, useNow } from "./kit";
 import { useScreenKeys } from "./keyboard";
@@ -108,7 +108,7 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings, 
     <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
       <View style={{ flex: 1, minWidth: 0 }}>
         <SearchField ref={input} value={s.filters.query} onChange={setQuery} onKey={onKey} regex={s.filters.regex} caseSensitive={s.filters.caseSensitive}
-          caseDisabled={s.filters.ranked && !s.filters.regex} searching={searching} theme={theme} compact={compact}
+          caseDisabled={sortsByRelevance(s.filters)} searching={searching} theme={theme} compact={compact}
           onToggleRegex={() => s.setFilters({ ...s.filters, regex: !s.filters.regex, ranked: s.filters.regex ? s.filters.ranked : false })}
           onToggleCase={() => s.setFilters({ ...s.filters, caseSensitive: !s.filters.caseSensitive })} />
       </View>
@@ -172,7 +172,7 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings, 
     onScrollToIndexFailed={({ averageItemLength, index }) => list.current?.scrollToOffset({ offset: Math.max(0, averageItemLength * index - 120), animated: false })}
     renderItem={({ item, index }) => item.kind === "group"
       ? <View style={{ paddingHorizontal: 12, paddingTop: index === 0 ? 0 : 18, paddingBottom: 6 }}><GroupLabel theme={theme} label={item.label} count={item.count} /></View>
-      : <SessionRow result={item.result} cursor={wide ? s.cursor : null} query={s.highlight} theme={theme} compact={compact} nowMs={nowMs} onSelect={(next) => select(next)} onOpen={open} />}
+      : <SessionRow result={item.result} cursor={wide ? s.cursor : null} query={s.highlightFor(item.result.host.id)} theme={theme} compact={compact} nowMs={nowMs} onSelect={(next) => select(next)} onOpen={open} />}
   />;
 
   return <View nativeID={ROOT_ID} style={{ flex: 1, backgroundColor: c.surface0 }} onLayout={(event) => setWidth(event.nativeEvent.layout.width)}>
@@ -182,13 +182,13 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings, 
       <View style={{ width: 1, backgroundColor: c.border }} />
       <View style={{ flex: 56, minWidth: 0 }}>
         {s.selected
-          ? <Preview result={s.selected} snippet={s.cursor?.snippet ?? null} query={s.highlight} theme={theme} compact={false} nowMs={nowMs} canOpen={opener.canOpen} onOpen={open} onOpenWorkspace={opener.openWorkspace} attachTo={attachTo} lookup={composers} />
+          ? <Preview result={s.selected} snippet={s.cursor?.snippet ?? null} query={s.highlightFor(s.selected.host.id)} theme={theme} compact={false} nowMs={nowMs} canOpen={opener.canOpen} onOpen={open} onOpenWorkspace={opener.openWorkspace} attachTo={attachTo} lookup={composers} />
           : s.history.isPending ? null : <Empty theme={theme} icon="PanelRight" title={s.searchable ? "Pick a line to read it in context" : "Pick a session to see how it went"} detail="↑ and ↓ move through the list; Enter opens the session." />}
       </View>
     </View> : resultsList}
     {!wide && sheetResult ? <Modal title={sheetResult.info.title} open onOpenChange={(next) => { if (!next) setSheet(null); }}>
       <Modal.Content contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, paddingBottom: 24, gap: 0 }}>
-        <Preview inSheet result={sheetResult} snippet={sheet?.snippet ?? null} query={s.highlight} theme={theme} compact={compact} nowMs={nowMs} canOpen={opener.canOpen} onOpen={open} onOpenWorkspace={(result) => { setSheet(null); opener.openWorkspace(result); }} attachTo={attachTo} lookup={composers} onAttached={() => setSheet(null)} />
+        <Preview inSheet result={sheetResult} snippet={sheet?.snippet ?? null} query={s.highlightFor(sheetResult.host.id)} theme={theme} compact={compact} nowMs={nowMs} canOpen={opener.canOpen} onOpen={open} onOpenWorkspace={(result) => { setSheet(null); opener.openWorkspace(result); }} attachTo={attachTo} lookup={composers} onAttached={() => setSheet(null)} />
       </Modal.Content>
     </Modal> : null}
     {opener.dialog}

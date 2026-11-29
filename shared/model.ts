@@ -8,6 +8,7 @@ import type {
   SnippetRole,
   WorkspaceSummary,
 } from "./contracts";
+import { indexedWordPatterns } from "./highlight";
 
 /**
  * Pure view-model helpers shared by the surface and its rows: joining the census into workspace
@@ -72,7 +73,10 @@ export interface HistoryFilters {
   /** Empty means any label; otherwise the workspace needs at least one of them. */
   labels: ReadonlySet<string>;
   period: PeriodMode;
-  /** Rank conversations by relevance through the index instead of listing grep hits. */
+  /**
+   * The sort: Best match (relevance) instead of Newest first. It only orders; what matches is decided
+   * by `regex` and `caseSensitive` (see `matchSettings`).
+   */
   ranked: boolean;
   regex: boolean;
   caseSensitive: boolean;
@@ -85,14 +89,32 @@ export const EMPTY_FILTERS: HistoryFilters = {
   projectIds: new Set(),
   labels: new Set(),
   period: "all",
-  ranked: false,
+  ranked: true,
   regex: false,
   caseSensitive: false,
 };
 
-/** Regex always greps; ranked mode needs the toggle on. */
+/** Best match is chosen and can apply: a regular expression has no relevance score. */
+export function sortsByRelevance(filters: HistoryFilters): boolean {
+  return filters.ranked && !filters.regex;
+}
+
+/** What the hosts are asked to match with, independent of the sort. */
+export interface MatchSettings { mode: SearchMode; regex: boolean; caseSensitive: boolean }
+
+/**
+ * Plain words match through the index: every word, in any order and any case. The index cannot
+ * tell letter case apart, so Match case and regular expressions grep the text as written. Best
+ * match needs the index's scores, so it ignores Match case (the toggle is off and disabled there)
+ * instead of asking grep, which has no scores to rank by.
+ */
+export function matchSettings(filters: HistoryFilters): MatchSettings {
+  const caseSensitive = filters.caseSensitive && !sortsByRelevance(filters);
+  return { mode: filters.regex || caseSensitive ? "regex" : "ranked", regex: filters.regex, caseSensitive };
+}
+
 export function searchMode(filters: HistoryFilters): SearchMode {
-  return filters.regex || !filters.ranked ? "regex" : "ranked";
+  return matchSettings(filters).mode;
 }
 
 export const METADATA_FIELD_LABELS: Record<string, string> = {
@@ -267,17 +289,34 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** A predicate mirroring the grep flags so metadata and transcript matches agree. */
-export function buildQueryMatcher(filters: HistoryFilters): QueryMatcher | null {
+/** How a query is matched: the fields of `HighlightQuery` that describe the engine. */
+export interface MatchEngine { regex: boolean; caseSensitive: boolean; ranked: boolean }
+
+/** The engine the settings ask for; an answer may differ (grep standing in for the index). */
+export function requestedEngine(filters: HistoryFilters): MatchEngine {
+  const settings = matchSettings(filters);
+  return { regex: settings.regex, caseSensitive: settings.caseSensitive, ranked: settings.mode === "ranked" };
+}
+
+/**
+ * A predicate mirroring the engine, so name and transcript matches agree: every word, any case,
+ * when the index matched, otherwise the text as written with grep's flags.
+ */
+export function buildQueryMatcher(filters: HistoryFilters, engine: MatchEngine = requestedEngine(filters)): QueryMatcher | null {
   const query = filters.query;
   if (query.trim().length === 0) return null;
-  const flags = filters.caseSensitive ? "" : "i";
+  const { regex, caseSensitive } = engine;
+  if (engine.ranked && !regex) {
+    const words = indexedWordPatterns(query);
+    return words ? (text) => words.every((word) => word.test(text)) : () => false;
+  }
+  const flags = caseSensitive ? "" : "i";
   try {
-    const pattern = new RegExp(filters.regex ? query : escapeRegExp(query), flags);
+    const pattern = new RegExp(regex ? query : escapeRegExp(query), flags);
     return (text) => pattern.test(text);
   } catch {
-    const needle = filters.caseSensitive ? query : query.toLowerCase();
-    return (text) => (filters.caseSensitive ? text : text.toLowerCase()).includes(needle);
+    const needle = caseSensitive ? query : query.toLowerCase();
+    return (text) => (caseSensitive ? text : text.toLowerCase()).includes(needle);
   }
 }
 
