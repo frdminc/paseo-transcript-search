@@ -13,7 +13,7 @@ import {
   resolveWorkspace,
 } from "./census";
 import { type IndexHandle, type IndexUnavailableReason, META_COLUMNS, closeIndex, openIndex } from "./index-db";
-import { PARSE_CAP, classifyLine } from "./snippets";
+import { PARSE_CAP, classifyLine, isInjectedUserText } from "./snippets";
 import { type TranscriptFile, resolveTranscripts } from "./transcripts";
 
 /**
@@ -23,8 +23,9 @@ import { type TranscriptFile, resolveTranscripts } from "./transcripts";
  *
  * Transcripts are append-only JSONL, so each file remembers how many bytes were consumed and a
  * later run reads only what was added. A file that shrank or whose first bytes changed is
- * rebuilt. Work happens in small batches, each its own transaction, with the event loop
- * released in between so searches and shutdown never wait more than one batch.
+ * rebuilt, and so is any change to a file the resolver marks as rewritten (OpenCode exports).
+ * Work happens in small batches, each its own transaction, with the event loop released in
+ * between so searches and shutdown never wait more than one batch.
  */
 
 const LOG_PREFIX = "[agents-history]";
@@ -62,6 +63,7 @@ interface FileRow {
 interface PlannedFile {
   path: string;
   kind: TranscriptFile["kind"];
+  rewritten: boolean;
   agentId: string;
   provider: string;
 }
@@ -291,7 +293,7 @@ async function runOnce(reason: string): Promise<void> {
   for (const { agent, files } of resolutions) {
     for (const file of files) {
       if (planned.has(file.path)) continue;
-      planned.set(file.path, { path: file.path, kind: file.kind, agentId: agent.id, provider: agent.provider });
+      planned.set(file.path, { path: file.path, kind: file.kind, rewritten: file.rewritten === true, agentId: agent.id, provider: agent.provider });
     }
   }
 
@@ -321,8 +323,10 @@ async function runOnce(reason: string): Promise<void> {
     const settled = row.indexed_at !== null && row.error === null;
     if (settled && row.size === size && row.mtime_ms === mtimeMs) continue;
     const headHash = await hashHead(file.path, size);
+    // A rewritten file (an OpenCode export) can change anywhere, so any change re-reads it whole.
     const rebuild =
-      row.byte_offset > 0 && (size < row.byte_offset || (row.head_hash !== "" && headHash !== row.head_hash));
+      row.byte_offset > 0 &&
+      (file.rewritten || size < row.byte_offset || (row.head_hash !== "" && headHash !== row.head_hash));
     jobs.push({ file, row, size, mtimeMs, headHash, rebuild });
   }
   rows.clear();
@@ -437,6 +441,8 @@ function mightHoldMessage(line: string, provider: string): boolean {
     case "codex":
       // Codex also mirrors each message into event_msg records; response_item is the canonical one.
       return line.includes('"response_item"');
+    case "opencode":
+      return line.includes('"provider":"opencode"');
     default:
       return true;
   }
@@ -502,7 +508,7 @@ async function indexFile(job: Job): Promise<void> {
     const text = extracted.text.trim();
     if (text.length === 0) return;
     // Injected context (system notes, tool manifests) is wrapped in a tag; nobody typed it.
-    if (extracted.role === "user" && text.startsWith("<")) return;
+    if (extracted.role === "user" && isInjectedUserText(file.provider, text)) return;
     const key = `${extracted.role} ${text}`;
     if (ring.includes(key)) return;
     ring.push(key);

@@ -5,7 +5,7 @@
 [![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.14.0-8A63D2?style=for-the-badge)](https://paseo.sh)
 [![License](https://img.shields.io/github/license/tomgrin10/paseo-transcript-search?style=for-the-badge&color=2563eb)](LICENSE)
 
-Find something said in any past Paseo session, on every connected host. Type a few words and see which sessions said them, with the words marked; read the match in its conversation; open the session on its own host, or attach the excerpt to the session you're in. Active and archived sessions, Claude subagents and Codex included.
+Find something said in any past Paseo session, on every connected host. Type a few words and see which sessions said them, with the words marked; read the match in its conversation; open the session on its own host, or attach the excerpt to the session you're in. Active and archived sessions, Claude subagents, Codex and OpenCode included.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/media/transcript-search-hero-light.png">
@@ -66,11 +66,13 @@ On a phone the filters scroll in one row and the preview opens as a sheet with t
 
 Transcripts stay on their own hosts; only matching lines and short excerpts reach the app. Literal and regex search use the host's `grep` (Windows hosts need one, such as Git for Windows'). Best match uses a SQLite FTS5 index built the first time you ask for it, and answers with `grep` until the index is ready. Large histories are searched in batches of 2,000 sessions; timeouts and output limits are reported as incomplete results, never silently dropped. Excerpts are read from the transcript a few turns at a time, skipping lines too large to parse.
 
+OpenCode keeps its sessions in a SQLite database rather than transcript files, so each OpenCode session is exported to a JSONL file when its history is loaded, read from either OpenCode's current tables or its legacy ones. Every search checks the export against the session's stored rows and rebuilds it when anything changed, edits included; the export keeps the prompts, the assistant's replies and tool calls with their output, and leaves out reasoning and injected context.
+
 **Settings → Plugins → Transcript Search → Display** hides the sidebar row (⌘K and `/recall` still work) and clears recent searches.
 
 ## Data and access
 
-Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`), read-only. Provider credentials in session records are dropped before anything leaves the host. The only thing it writes is the disposable search index, `$PASEO_HOME/plugin-data/agents-history/search.sqlite`; recent searches stay in the app on your device.
+Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
 
 ## Development
 
