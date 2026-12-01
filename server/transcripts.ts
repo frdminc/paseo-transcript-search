@@ -281,6 +281,8 @@ const SUBAGENT_SPAWNED = /Created the following subagents?:/;
 const SUBAGENT_ID = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
 /** Stop looking for subagents in a pathological transcript. */
 const SUBAGENT_SCAN_BYTES = 256 * 1024 * 1024;
+/** A conversation's log files, the preferred one first. */
+const ANTIGRAVITY_LOGS: readonly string[] = ["transcript.jsonl", "transcript_full.jsonl"];
 
 interface SubagentScan {
   size: number;
@@ -304,15 +306,32 @@ function antigravityRoots(): string[] {
   return [antigravityRoot(), join(homedir(), ".gemini", "antigravity")];
 }
 
-function antigravityLog(root: string, id: string, name = "transcript.jsonl"): string {
-  return join(root, "brain", id, ".system_generated", "logs", name);
+/** The log a conversation is read from under one root, or null when it has none there. */
+async function antigravityLog(root: string, id: string): Promise<string | null> {
+  for (const name of ANTIGRAVITY_LOGS) {
+    const path = join(root, "brain", id, ".system_generated", "logs", name);
+    if (await isFile(path)) return path;
+  }
+  return null;
+}
+
+/**
+ * The name a transcript file goes by outside the host, never a path: its base name. Every Antigravity
+ * conversation logs under the same name, so a subagent's is prefixed with its conversation id.
+ */
+export function transcriptFileName({ path, kind }: Pick<TranscriptFile, "path" | "kind">): string {
+  const name = basename(path);
+  if (kind !== "subagent" || !ANTIGRAVITY_LOGS.includes(name)) return name;
+  const [id, generated, logs] = path.split(/[\\/]/).slice(-4, -1);
+  return id && generated === ".system_generated" && logs === "logs" ? `${id}/${name}` : name;
 }
 
 /**
  * The conversation id behind a persisted handle: plain, or wrapped by Paseo's Antigravity plugin as
  * `plugin:{"version":1,"data":{"sessionId":"…"}}` (`conversationId` in some records).
  */
-function antigravitySessionId(handle: string): string | null {
+function antigravitySessionId(handle: string | null | undefined): string | null {
+  if (!handle) return null;
   let id: unknown = handle;
   const wrapped = handle.startsWith(PLUGIN_HANDLE_PREFIX);
   if (wrapped || handle.startsWith("{")) {
@@ -332,20 +351,24 @@ function antigravitySessionId(handle: string): string | null {
  * output and in files an agent read, and those belong to sessions that are not its subagents.
  */
 function noteSubagents(line: string, scan: SubagentScan): void {
-  if (line.includes('"PLANNER_RESPONSE"')) {
-    scan.spawning = line.includes('"invoke_subagent"');
-    return;
-  }
-  if (!scan.spawning || !line.includes("conversationId")) return;
-  let record: { type?: unknown; content?: unknown } | null;
+  // Only the record's own type and calls count: any line may quote either name.
+  const planner = line.includes('"PLANNER_RESPONSE"');
+  if (!planner && (!scan.spawning || !line.includes("conversationId"))) return;
+  let record: { type?: unknown; content?: unknown; tool_calls?: unknown } | null;
   try {
-    record = JSON.parse(line) as { type?: unknown; content?: unknown } | null;
+    record = JSON.parse(line) as typeof record;
   } catch {
     return;
   }
+  if (record?.type === "PLANNER_RESPONSE") {
+    scan.spawning = Array.isArray(record.tool_calls) && record.tool_calls.some(
+      (call: unknown) => typeof call === "object" && call !== null && (call as { name?: unknown }).name === "invoke_subagent",
+    );
+    return;
+  }
   const content = record?.content;
-  if (record?.type === "USER_INPUT" || typeof content !== "string" || !SUBAGENT_SPAWNED.test(content)) return;
-  for (const match of content.matchAll(SUBAGENT_ID)) scan.ids.add(match[1] as string);
+  if (!scan.spawning || record?.type === "USER_INPUT" || typeof content !== "string" || !SUBAGENT_SPAWNED.test(content)) return;
+  for (const match of content.matchAll(SUBAGENT_ID)) scan.ids.add((match[1] as string).toLowerCase());
 }
 
 /**
@@ -408,21 +431,16 @@ async function spawnedSubagents(path: string): Promise<string[]> {
 }
 
 async function resolveAntigravity(record: AgentRecord): Promise<TranscriptResolution> {
-  const handle = record.persistence?.sessionId ?? record.persistence?.nativeHandle ?? null;
-  const id = handle ? antigravitySessionId(handle) : null;
+  const id = antigravitySessionId(record.persistence?.sessionId) ?? antigravitySessionId(record.persistence?.nativeHandle);
   if (!id) return { files: [], reason: "no-session" };
   for (const root of antigravityRoots()) {
-    const compact = antigravityLog(root, id);
-    if (!(await isFile(compact))) {
-      const full = antigravityLog(root, id, "transcript_full.jsonl");
-      if (await isFile(full)) return { files: [{ path: full, kind: "main" }] };
-      continue;
-    }
-    const files: TranscriptFile[] = [{ path: compact, kind: "main" }];
-    for (const subagent of await spawnedSubagents(compact)) {
-      if (subagent === id) continue;
-      const path = antigravityLog(root, subagent);
-      if (await isFile(path)) files.push({ path, kind: "subagent" });
+    const main = await antigravityLog(root, id);
+    if (!main) continue;
+    const files: TranscriptFile[] = [{ path: main, kind: "main" }];
+    for (const subagent of await spawnedSubagents(main)) {
+      if (subagent === id.toLowerCase()) continue;
+      const path = await antigravityLog(root, subagent);
+      if (path) files.push({ path, kind: "subagent" });
     }
     return { files };
   }

@@ -5,6 +5,7 @@ import { MARK_END, MARK_START, buildMatchExpression, hasMarker, splitSnippetMark
 import type { IndexHandle } from "./index-db";
 import { META_COLUMNS } from "./index-db";
 import { collapseWhitespace } from "./snippets";
+import { transcriptFileName } from "./transcripts";
 
 /**
  * Ranked search over the FTS5 index. Two queries run: one over what was said, one over the
@@ -66,10 +67,6 @@ const META_SQL = `
 
 const KINDS_SQL = "SELECT id, kind, path FROM files WHERE agent_id IN (SELECT value FROM json_each(?1))";
 const SEARCHABLE_SQL = "SELECT DISTINCT agent_id FROM files WHERE agent_id IN (SELECT value FROM json_each(?1))";
-
-function baseName(path: string): string {
-  return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
-}
 
 function toRole(value: string): SnippetRole {
   return value === "user" || value === "assistant" || value === "tool" ? value : "other";
@@ -134,8 +131,9 @@ export function rankedSearch(
     const kinds = new Map<number, Snippet["file"]>();
     const names = new Map<number, string>();
     for (const row of db.prepare(KINDS_SQL).all(ids) as { id: number; kind: string; path: string }[]) {
-      kinds.set(Number(row.id), row.kind === "subagent" ? "subagent" : "main");
-      names.set(Number(row.id), baseName(row.path));
+      const kind = row.kind === "subagent" ? "subagent" : "main";
+      kinds.set(Number(row.id), kind);
+      names.set(Number(row.id), transcriptFileName({ path: row.path, kind }));
     }
 
     const agents = new Map<string, AgentScore>();

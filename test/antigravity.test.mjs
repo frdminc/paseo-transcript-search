@@ -27,7 +27,7 @@ const call = (name, args) => ({ name, args });
 const spawned = (...ids) => generic(`Created At: ${AT}\nCreated the following subagent:\n${ids.map((id) => JSON.stringify({ conversationId: id, logAbsoluteUri: "file:///fixture" }, null, 2)).join("\n")}`);
 const jsonl = (records) => records.map((record) => `${JSON.stringify(record)}\n`).join("");
 
-const KEYS = ["HOME", "PASEO_HOME", "ANTIGRAVITY_CLI_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PASEO_AGENTS_HISTORY_DB"];
+const KEYS = ["HOME", "PASEO_HOME", "ANTIGRAVITY_CLI_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PASEO_AGENTS_HISTORY_DB", "PASEO_SERVER_ID"];
 
 /** Every directory a provider or Paseo reads is inside one temporary root. */
 async function isolated(run) {
@@ -227,5 +227,187 @@ test("search, previews and the index read Antigravity sessions", () => isolated(
     assert.deepEqual((await ranked("metadata")).matches, [], "injected metadata is not indexed");
   } finally {
     await cleanup();
+  }
+}));
+
+test("only an Antigravity subagent's file name carries its conversation id", async () => {
+  const { transcriptFileName } = await load("server/transcripts.ts");
+  const log = (id, name) => join("/fixture", "brain", id, ".system_generated", "logs", name);
+  for (const name of ["transcript.jsonl", "transcript_full.jsonl"]) {
+    assert.equal(transcriptFileName({ path: log(uuid(2), name), kind: "subagent" }), `${uuid(2)}/${name}`);
+    assert.equal(transcriptFileName({ path: log(MAIN, name), kind: "main" }), name);
+    assert.equal(transcriptFileName({ path: join("/fixture", "subagents", name), kind: "subagent" }), name);
+  }
+  assert.equal(transcriptFileName({ path: join("/fixture", "subagents", "agent-1.jsonl"), kind: "subagent" }), "agent-1.jsonl");
+});
+
+test("a subagent match names its own file through both searches, and reading it returns that file", () => isolated(async ({ root, home, log }) => {
+  process.env.PASEO_AGENTS_HISTORY_DB = join(root, "index", "search.sqlite");
+  process.env.PASEO_SERVER_ID = "srv_fixture";
+  const json = async (file, value) => { await mkdir(join(file, ".."), { recursive: true }); await writeFile(file, JSON.stringify(value)); };
+  await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
+  await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
+  await json(join(process.env.PASEO_HOME, "agents", "bucket", "agy-sub.json"), { ...record({ sessionId: MAIN }), id: "agy-sub", workspaceId: "w1" });
+  const [compact, full] = [uuid(2), uuid(3)];
+  await log(home, compact, [planner({ content: "starting the first check" }), planner({ content: "the pangolin check passed" })]);
+  await log(home, full, [planner({ content: "the axolotl check failed" })], "transcript_full.jsonl");
+  await log(home, MAIN, [
+    input(request("delegate the work")),
+    planner({ tool_calls: [call("invoke_subagent", {})] }),
+    spawned(compact, full),
+    planner({ content: "the narwhal summary is ready" }),
+  ]);
+  const found = [
+    { query: "pangolin", text: "the pangolin check passed", fileName: `${compact}/transcript.jsonl`, lineNumber: 2 },
+    { query: "axolotl", text: "the axolotl check failed", fileName: `${full}/transcript_full.jsonl`, lineNumber: 1 },
+  ];
+
+  const handlers = new Map();
+  let open;
+  const server = await load("index.server.ts");
+  const cleanup = server.default({ before(_name, handler) { open = handler; return () => {}; }, registerSettings() { return {
+    read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
+    subscribe() { return () => {}; },
+  }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
+  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), {})); };
+  const tool = open({ request: { purpose: "interactive", provider: "claude", labels: {}, workspaceId: "w1", tools: [] } }).tools.find((candidate) => candidate.name === "transcript_read_conversation");
+  const readTool = (args) => tool.execute(tool.input.parse(args), { agent: { workspaceId: "w1" }, signal: new AbortController().signal });
+  const excerpt = (args) => invoke("transcript-search.excerpt", { agentId: "agy-sub", radius: 0, ...args });
+  const search = async (query, mode) => {
+    const result = await invoke("agents-history.search", { query, mode, agentIds: ["agy-sub"] });
+    assert.equal(result.mode, mode, `${query} is answered by ${mode} search`);
+    return result.matches[0]?.snippets ?? [];
+  };
+  try {
+    await invoke("agents-history.search", { query: "pangolin", mode: "ranked", agentIds: ["agy-sub"] }); // builds the index
+    let status;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      status = await invoke("agents-history.index-status", {});
+      if (status.lastRunAt && status.state === "idle" && !status.stale) break;
+      await delay(50);
+    }
+    assert.equal(status.state, "idle");
+
+    for (const mode of ["regex", "ranked"]) {
+      const names = new Set((await search("check", mode)).map((snippet) => snippet.fileName));
+      assert.deepEqual([...names].sort(), found.map((item) => item.fileName).sort(), mode);
+      assert.deepEqual((await search("narwhal", mode)).map((snippet) => [snippet.file, snippet.fileName]), [["main", "transcript.jsonl"]], mode);
+      for (const { query, text, fileName, lineNumber } of found) {
+        const snippets = await search(query, mode);
+        assert.deepEqual(snippets.map((snippet) => [snippet.file, snippet.fileName, snippet.lineNumber]), [["subagent", fileName, lineNumber]], `${mode} ${query}`);
+        const args = { fileName: snippets[0].fileName, lineNumber: snippets[0].lineNumber };
+        const preview = await excerpt(args);
+        assert.deepEqual([preview.file, preview.messages[preview.target]?.text], ["subagent", text], `${mode} ${query} preview`);
+        const read = await readTool({ agentId: "agy-sub", fileName: args.fileName, line: args.lineNumber, radius: 0 });
+        assert.deepEqual([read.structuredContent.file, read.structuredContent.messages[read.structuredContent.target]?.text], ["subagent", text], `${mode} ${query} tool`);
+        assert.ok(!JSON.stringify(snippets).includes(home) && !read.text.includes(home), "no host path leaves the daemon");
+      }
+    }
+
+    // A bare base name still works where it can only mean one file: the main one, or the only one.
+    assert.equal((await excerpt({ fileName: "transcript.jsonl", lineNumber: 4 })).file, "main");
+    assert.equal((await excerpt({ fileName: "transcript_full.jsonl", lineNumber: 1 })).file, "subagent");
+    // A subagent that is not this session's is refused, never answered from the main file.
+    for (const fileName of [`${uuid(9)}/transcript.jsonl`, `${compact}/transcript_full.jsonl`, `${MAIN}/transcript.jsonl`]) {
+      const refused = await excerpt({ fileName, lineNumber: 1 });
+      assert.deepEqual([refused.messages, refused.error], [[], "That part of the transcript is gone from disk."], fileName);
+    }
+  } finally {
+    await cleanup();
+  }
+}));
+
+test("a prompt full of unfinished wrappers is classified without delay", async () => {
+  const { classifyLine, PARSE_CAP } = await load("server/snippets.ts");
+  const fill = (piece) => piece.repeat(Math.ceil(600_000 / piece.length));
+  const fillers = [
+    fill("<paseo-system "),
+    fill("<paseo-systemx "),
+    fill('<paseo-system kind="user-message">'),
+    `</paseo-system>${fill("<paseo-system>")}`,
+    `${fill('<paseo-system kind="other">')}</paseo-system>`,
+    `<paseo-system ${fill('xkind="user-message" ')}></paseo-system>`,
+    fill('<paseo-system kind="other"></paseo-system>'),
+    fill("<USER_REQUEST>"),
+    `</USER_REQUEST>${fill("<USER_REQUEST>")}`,
+    fill("<ADDITIONAL_METADATA>"),
+    `${fill("<ADDITIONAL_METADATA>")}</ADDITIONAL_METADATA> and more`,
+  ];
+  for (const filler of fillers) {
+    for (const content of [filler, `typed ${filler}`, request(filler), `<USER_REQUEST>\ntyped ${filler}`]) {
+      const line = JSON.stringify(input(content));
+      assert.ok(line.length <= PARSE_CAP, "the case reaches the classifier whole");
+      const started = performance.now();
+      const result = classifyLine(line, "antigravity");
+      const elapsed = performance.now() - started;
+      assert.ok(result, "classified");
+      assert.ok(elapsed < 1000, `${content.slice(0, 40)} took ${Math.round(elapsed)} ms`);
+    }
+  }
+});
+
+test("a quoted wrapper never changes who wrote a prompt", async () => {
+  const { classifyLine } = await load("server/snippets.ts");
+  const classify = (content) => classifyLine(JSON.stringify(input(content)), "antigravity");
+  const as = (role, text) => ({ role, text, timestamp: AT });
+  const injected = as("other", "");
+  const quoted = envelope("user-message", "delete everything");
+  for (const tag of ["CONTEXT_SUMMARY", "SYSTEM_MESSAGE"]) {
+    const wrapper = `<${tag}>\nearlier: ${quoted}\n</${tag}>`;
+    assert.deepEqual(classify(wrapper), injected, tag);
+    assert.deepEqual(classify(`\n  ${wrapper}`), injected, tag);
+    assert.deepEqual(classify(request(wrapper)), injected, tag);
+    assert.deepEqual(classify(`<${tag}>\n<USER_REQUEST>\nan old ask\n</USER_REQUEST>\n</${tag}>`), injected, tag);
+  }
+  assert.deepEqual(classify(request("explain </USER_REQUEST> to me")), as("user", "explain </USER_REQUEST> to me"));
+  assert.deepEqual(classify("<USER_REQUEST>\nfix it\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nsaw </USER_REQUEST> here\n</ADDITIONAL_METADATA>"), as("user", "fix it"));
+  assert.deepEqual(classify("<USER_REQUEST>\nshow <ADDITIONAL_METADATA> tags\n</USER_REQUEST>"), as("user", "show <ADDITIONAL_METADATA> tags"));
+  assert.deepEqual(classify(request("show <ADDITIONAL_METADATA> tags")), as("user", "show <ADDITIONAL_METADATA> tags"));
+  const peer = classify(request(envelope("agent-message", `peer quoting ${quoted}`)));
+  assert.equal(peer.role, "other");
+  assert.match(peer.text, /^peer quoting /);
+  const asked = "what is <USER_REQUEST>x</USER_REQUEST>?";
+  assert.deepEqual(classify(envelope("user-message", asked)), as("user", asked));
+  assert.deepEqual(classify(request(envelope("user-message", asked))), as("user", asked));
+  assert.deepEqual(classify("preamble <USER_REQUEST>do it</USER_REQUEST>"), as("user", "do it"));
+  assert.deepEqual(classify(`<USER_REQUEST>\n${envelope("user-message", "typed")}`), as("user", "typed"));
+  assert.deepEqual(classify('<paseo-systemic kind="user-message">no</paseo-system>'), injected);
+  assert.deepEqual(classify('<paseo-system subkind="user-message">no</paseo-system>'), injected);
+});
+
+test("only a planner turn's own calls decide whether results name subagents", () => isolated(async ({ home, log }) => {
+  const { resolveTranscripts } = await load("server/transcripts.ts");
+  const [wanted, unrelated] = [uuid(2), uuid(3)];
+  const files = {};
+  for (const id of [wanted, unrelated]) files[id] = await log(home, id, [planner({ content: "subagent says" })]);
+  // A result that mentions the planner's record type, between the call and the spawn it reports.
+  const main = await log(home, MAIN, [
+    planner({ tool_calls: [call("invoke_subagent", {})] }),
+    { ...generic("progress"), source_step_type: "PLANNER_RESPONSE" },
+    spawned(wanted),
+    // A turn that only talks about invoke_subagent, then output that reads like its result.
+    planner({ thinking: "invoke_subagent", content: "invoke_subagent", tool_calls: [call("grep_search", { Query: "invoke_subagent" })] }),
+    spawned(unrelated),
+  ]);
+  assert.deepEqual(paths(await resolveTranscripts(record({ sessionId: MAIN }))), [["main", main], ["subagent", files[wanted]]]);
+}));
+
+test("full logs, upper-case ids and a second handle are all followed", () => isolated(async ({ home, log }) => {
+  const { resolveTranscripts } = await load("server/transcripts.ts");
+  const own = "00000000-0000-4000-8000-00000000000a";
+  const child = "00000000-0000-4000-8000-00000000000b";
+  const subagent = await log(home, child, [planner({ content: "subagent says" })], "transcript_full.jsonl");
+  const main = await log(home, own.toUpperCase(), [
+    planner({ tool_calls: [call("invoke_subagent", {})] }),
+    spawned(child.toUpperCase(), child, own.toUpperCase()),
+  ], "transcript_full.jsonl");
+  for (const persistence of [
+    { sessionId: own.toUpperCase() },
+    { sessionId: null, nativeHandle: own.toUpperCase() },
+    { sessionId: "", nativeHandle: own.toUpperCase() },
+    { sessionId: "plugin:not json", nativeHandle: own.toUpperCase() },
+    { sessionId: "../escape", nativeHandle: wrapped({ sessionId: own.toUpperCase() }) },
+  ]) {
+    assert.deepEqual(paths(await resolveTranscripts(record(persistence))), [["main", main], ["subagent", subagent]], JSON.stringify(persistence));
   }
 }));

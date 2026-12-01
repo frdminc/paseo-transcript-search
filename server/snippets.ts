@@ -175,16 +175,64 @@ function classifyOpencode(record: Record<string, unknown>): Extracted | null {
 }
 
 const XML_ENTITIES: Record<string, string> = { "&quot;": '"', "&apos;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" };
+const XML_ENTITY = /&(?:quot|apos|lt|gt|amp);/g;
+const PASEO_OPEN = "<paseo-system";
+const PASEO_CLOSE = "</paseo-system>";
+const REQUEST_OPEN = "<USER_REQUEST>";
+const REQUEST_CLOSE = "</USER_REQUEST>";
+const METADATA_OPEN = "<ADDITIONAL_METADATA>";
+const METADATA_CLOSE = "</ADDITIONAL_METADATA>";
+const WORD_CHARACTER = /^\w/;
 
-/** The bodies of Paseo's message envelopes of one kind, unescaped; null when there is none. */
+/** Whether an envelope's opening tag, from `<` up to `>`, carries this attribute as a whole word. */
+function hasAttribute(header: string, attribute: string): boolean {
+  for (let at = header.indexOf(attribute); at !== -1; at = header.indexOf(attribute, at + 1)) {
+    if (!WORD_CHARACTER.test(header.charAt(at - 1))) return true;
+  }
+  return false;
+}
+
+/**
+ * The bodies of Paseo's message envelopes of one kind, unescaped; null when there is none. One pass
+ * of plain searches, so no prompt can make it slow: an envelope is stepped over whole, whatever its
+ * kind, and the first opening tag that is never closed ends the scan.
+ */
 function paseoEnvelopes(text: string, kind: "user-message" | "agent-message"): string | null {
-  const pattern = new RegExp(`<paseo-system\\b[^>]*\\bkind="${kind}"[^>]*>([\\s\\S]*?)</paseo-system>`, "g");
-  const matches = [...text.matchAll(pattern)];
-  if (matches.length === 0) return null;
-  return matches
-    .map((match) => (match[1] ?? "").replace(/&(?:quot|apos|lt|gt|amp);/g, (entity) => XML_ENTITIES[entity] ?? entity).trim())
+  const bodies: string[] = [];
+  let from = 0;
+  for (;;) {
+    const open = text.indexOf(PASEO_OPEN, from);
+    if (open === -1) break;
+    const attributes = open + PASEO_OPEN.length;
+    if (WORD_CHARACTER.test(text.charAt(attributes))) {
+      from = attributes;
+      continue;
+    }
+    const headerEnd = text.indexOf(">", attributes);
+    if (headerEnd === -1) break;
+    const close = text.indexOf(PASEO_CLOSE, headerEnd + 1);
+    if (close === -1) break;
+    if (hasAttribute(text.slice(open, headerEnd), `kind="${kind}"`)) bodies.push(text.slice(headerEnd + 1, close));
+    from = close + PASEO_CLOSE.length;
+  }
+  if (bodies.length === 0) return null;
+  return bodies
+    .map((body) => body.replace(XML_ENTITY, (entity) => XML_ENTITIES[entity] ?? entity).trim())
     .filter(Boolean)
     .join("\n");
+}
+
+/** The content without the metadata block that ends it. */
+function withoutTrailingMetadata(content: string): string {
+  const trimmed = content.trimEnd();
+  if (!trimmed.endsWith(METADATA_CLOSE)) return trimmed;
+  const open = trimmed.lastIndexOf(METADATA_OPEN);
+  return open === -1 ? trimmed : trimmed.slice(0, open);
+}
+
+/** Text led by a tag that is neither the request's nor Paseo's: a context summary, a system note. */
+function isInjectedWrapper(text: string): boolean {
+  return text.startsWith("<") && !text.startsWith(REQUEST_OPEN) && !text.startsWith(PASEO_OPEN);
 }
 
 /**
@@ -192,16 +240,26 @@ function paseoEnvelopes(text: string, kind: "user-message" | "agent-message"): s
  * metadata after it and, under Paseo, the message itself in an envelope that says who sent it.
  */
 function classifyAntigravityInput(content: string, timestamp: string | undefined): Extracted {
-  const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(content);
-  const text = request ? (request[1] ?? "") : content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>\s*$/, "");
+  // Injected context is set aside before anything inside it is read: it may quote a request or an
+  // envelope that was never sent.
+  const injected: Extracted = { role: "other", text: "", timestamp };
+  let text = withoutTrailingMetadata(content).trim();
+  if (isInjectedWrapper(text)) return injected;
+  // A message that is already an envelope may mention the request tags; they are its words.
+  const open = text.startsWith(PASEO_OPEN) ? -1 : text.indexOf(REQUEST_OPEN);
+  // The last closing tag, so that a prompt may quote one.
+  const close = text.lastIndexOf(REQUEST_CLOSE);
+  if (open !== -1 && close > open) {
+    text = text.slice(open + REQUEST_OPEN.length, close).trim();
+    if (isInjectedWrapper(text)) return injected;
+  }
   const typed = paseoEnvelopes(text, "user-message");
   if (typed !== null) return { role: "user", text: typed, timestamp };
   const peer = paseoEnvelopes(text, "agent-message");
   if (peer !== null) return { role: "other", text: peer, timestamp };
-  const trimmed = text.trim();
-  // A bare tag (a context summary, a system note) is injected; nobody typed it.
-  if (trimmed.startsWith("<")) return { role: "other", text: "", timestamp };
-  return { role: "user", text: trimmed, timestamp };
+  // Any other bare tag (an unfinished request, another Paseo notice) was not typed either.
+  if (text.startsWith("<")) return injected;
+  return { role: "user", text, timestamp };
 }
 
 /** Antigravity often encodes a string tool argument twice: a string holding a quoted JSON string. */
