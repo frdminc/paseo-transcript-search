@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import type { Excerpt, ExcerptMessage } from "../shared/contracts";
 import { loadAgentRecords } from "./census";
 import { PARSE_CAP, buildLocator, classifyLine, collapseWhitespace } from "./snippets";
-import { resolveTranscripts } from "./transcripts";
+import { type TranscriptFile, resolveTranscripts, transcriptFileName } from "./transcripts";
 
 /**
  * Reads a few readable messages around one transcript line, for the match preview, the composer
@@ -209,13 +209,21 @@ export async function readFileExcerpt(path: string, provider: string, options: R
   };
 }
 
+/** The session's file that goes by `fileName`. A bare base name also works while only one file has it. */
+function namedTranscript(files: readonly TranscriptFile[], fileName: string): TranscriptFile | undefined {
+  const exact = files.find((candidate) => transcriptFileName(candidate) === fileName);
+  if (exact) return exact;
+  const [only, ...others] = files.filter((candidate) => basename(candidate.path) === fileName);
+  return others.length === 0 ? only : undefined;
+}
+
 /** Resolves the agent's own transcript files; a file name outside them is refused. */
 export async function excerptForAgent(agentId: string, fileName: string | undefined, options: ReadOptions): Promise<Excerpt> {
   const record = (await loadAgentRecords()).find((candidate) => candidate.id === agentId);
   const empty: Excerpt = { messages: [], target: null, file: "main", more: false, opening: null };
   if (!record) return { ...empty, error: "This session is no longer on this host." };
   const { files, reason } = await resolveTranscripts(record);
-  const file = fileName ? files.find((candidate) => basename(candidate.path) === fileName) : files.find((candidate) => candidate.kind === "main") ?? files[0];
+  const file = fileName ? namedTranscript(files, fileName) : files.find((candidate) => candidate.kind === "main") ?? files[0];
   if (!file) {
     return { ...empty, error: reason === "unsupported-provider" ? "This provider keeps no transcript to read." : fileName ? "That part of the transcript is gone from disk." : "The transcript is gone from disk." };
   }

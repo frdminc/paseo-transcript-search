@@ -110,7 +110,10 @@ export const SnippetSchema = z.object({
   clipped: z.boolean().optional(),
   /** Relevance of this chunk in ranked mode; higher is better. */
   score: z.number().optional(),
-  /** Base name of the transcript file the line is in, so a subagent line can be read in context. */
+  /**
+   * Name of the transcript file the line is in, so a subagent line can be read in context: its base
+   * name, or `<conversationId>/<base name>` for an Antigravity subagent. Never a host path.
+   */
   fileName: z.string().optional(),
 });
 export type Snippet = z.infer<typeof SnippetSchema>;
@@ -238,7 +241,7 @@ export const readExcerpt = defineRpc({
   name: "transcript-search.excerpt",
   input: z.object({
     agentId: z.string().min(1),
-    /** Base name of the file to read; the main transcript when omitted. */
+    /** The snippet's `fileName`; the main transcript when omitted. */
     fileName: z.string().min(1).max(300).optional(),
     lineNumber: z.number().int().positive().optional(),
     /** Messages kept on each side of the line. */
