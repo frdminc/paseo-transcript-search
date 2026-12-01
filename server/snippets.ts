@@ -174,13 +174,78 @@ function classifyOpencode(record: Record<string, unknown>): Extracted | null {
   return { role: "other", text, timestamp };
 }
 
+const XML_ENTITIES: Record<string, string> = { "&quot;": '"', "&apos;": "'", "&lt;": "<", "&gt;": ">", "&amp;": "&" };
+
+/** The bodies of Paseo's message envelopes of one kind, unescaped; null when there is none. */
+function paseoEnvelopes(text: string, kind: "user-message" | "agent-message"): string | null {
+  const pattern = new RegExp(`<paseo-system\\b[^>]*\\bkind="${kind}"[^>]*>([\\s\\S]*?)</paseo-system>`, "g");
+  const matches = [...text.matchAll(pattern)];
+  if (matches.length === 0) return null;
+  return matches
+    .map((match) => (match[1] ?? "").replace(/&(?:quot|apos|lt|gt|amp);/g, (entity) => XML_ENTITIES[entity] ?? entity).trim())
+    .filter(Boolean)
+    .join("\n");
+}
+
+/**
+ * Antigravity stores a prompt with the context it was sent with: the request in `<USER_REQUEST>`,
+ * metadata after it and, under Paseo, the message itself in an envelope that says who sent it.
+ */
+function classifyAntigravityInput(content: string, timestamp: string | undefined): Extracted {
+  const request = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(content);
+  const text = request ? (request[1] ?? "") : content.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>\s*$/, "");
+  const typed = paseoEnvelopes(text, "user-message");
+  if (typed !== null) return { role: "user", text: typed, timestamp };
+  const peer = paseoEnvelopes(text, "agent-message");
+  if (peer !== null) return { role: "other", text: peer, timestamp };
+  const trimmed = text.trim();
+  // A bare tag (a context summary, a system note) is injected; nobody typed it.
+  if (trimmed.startsWith("<")) return { role: "other", text: "", timestamp };
+  return { role: "user", text: trimmed, timestamp };
+}
+
+/** Antigravity often encodes a string tool argument twice: a string holding a quoted JSON string. */
+function decodeToolArguments(args: unknown): unknown {
+  if (!isRecord(args)) return args ?? {};
+  return Object.fromEntries(Object.entries(args).map(([key, value]) => {
+    if (typeof value !== "string" || !value.startsWith('"')) return [key, value];
+    try {
+      const decoded: unknown = JSON.parse(value);
+      return [key, typeof decoded === "string" ? decoded : value];
+    } catch {
+      return [key, value];
+    }
+  }));
+}
+
+function classifyAntigravity(record: Record<string, unknown>): Extracted {
+  const type = asString(record["type"]);
+  const timestamp = asString(record["created_at"]) ?? undefined;
+  if (type === "USER_INPUT") return classifyAntigravityInput(asString(record["content"]) ?? "", timestamp);
+  if (type === "PLANNER_RESPONSE") {
+    // `thinking` is the model's private reasoning: it is never shown as something the agent said.
+    const spoken = asString(record["content"])?.trim() ?? "";
+    if (spoken) return { role: "assistant", text: spoken, timestamp };
+    const calls = Array.isArray(record["tool_calls"]) ? record["tool_calls"].filter(isRecord) : [];
+    if (calls.length > 0) {
+      // One `name {json}` line per call.
+      const text = calls
+        .map((call) => `${asString(call["name"]) ?? "tool"} ${safeStringify(decodeToolArguments(call["arguments"] ?? call["args"] ?? call["input"]))}`)
+        .join("\n");
+      return { role: "tool", text, timestamp };
+    }
+  }
+  return { role: "other", text: "", timestamp };
+}
+
 /**
  * Whether a user message is injected context (system notes, tool manifests wrapped in a tag)
  * rather than something the person typed. OpenCode exports carry only typed prompts (it stores
- * injected context as separate message types), so a prompt that starts with `<` is kept.
+ * injected context as separate message types), so a prompt that starts with `<` is kept. So is an
+ * Antigravity one: its classifier has already removed the wrappers and set injected context aside.
  */
 export function isInjectedUserText(provider: string, text: string): boolean {
-  return provider !== "opencode" && text.startsWith("<");
+  return provider !== "opencode" && provider !== "antigravity" && text.startsWith("<");
 }
 
 /** Best-effort extraction for providers whose record shape is not known. */
@@ -223,6 +288,8 @@ export function classifyLine(raw: string, provider: string): Extracted | null {
       return classifyCodex(parsed);
     case "opencode":
       return classifyOpencode(parsed);
+    case "antigravity":
+      return classifyAntigravity(parsed);
     default:
       return classifyGeneric(parsed);
   }
@@ -231,11 +298,11 @@ export function classifyLine(raw: string, provider: string): Extracted | null {
 /** Reads a role off the first few hundred characters when the line cannot be parsed. */
 export function sniffRole(raw: string): SnippetRole {
   const head = raw.slice(0, ROLE_SNIFF_LENGTH);
-  const typed = /"type"\s*:\s*"(user|assistant)"/.exec(head);
+  const typed = /"type"\s*:\s*"(user|assistant|USER_INPUT|PLANNER_RESPONSE)"/.exec(head);
   const role = /"role"\s*:\s*"(user|assistant)"/.exec(head);
   const found = typed?.[1] ?? role?.[1];
-  if (found === "user") return "user";
-  if (found === "assistant") return "assistant";
+  if (found === "user" || found === "USER_INPUT") return "user";
+  if (found === "assistant" || found === "PLANNER_RESPONSE") return "assistant";
   return "other";
 }
 

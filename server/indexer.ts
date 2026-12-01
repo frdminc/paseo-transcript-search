@@ -443,6 +443,8 @@ function mightHoldMessage(line: string, provider: string): boolean {
       return line.includes('"response_item"');
     case "opencode":
       return line.includes('"provider":"opencode"');
+    case "antigravity":
+      return line.includes('"USER_INPUT"') || line.includes('"PLANNER_RESPONSE"');
     default:
       return true;
   }
