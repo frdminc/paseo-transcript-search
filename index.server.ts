@@ -3,7 +3,7 @@ import { contributeAgentTools } from "./server/native-tools";
 import { displayFeed, displayPreferences } from "./shared/display";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { buildCensus, clearCensusCaches, setHideHelperAgents } from "./server/census";
-import { getIndexStatus, stopIndexer } from "./server/indexer";
+import { getIndexStatus, markIndexStale, stopIndexer } from "./server/indexer";
 import { abortAllSearches, runSearch } from "./server/search";
 import { clearTranscriptCaches } from "./server/transcripts";
 import { attachItem, attachSearch, hostIdentity, indexStatus, listHistory, readExcerpt, restoreAgent, searchHistory } from "./shared/contracts";
@@ -16,8 +16,12 @@ export default function contribute(server: PluginServerContext) {
   const removeTools = contributeAgentTools(server);
   const settings = server.registerSettings(displayPreferences);
   const stopDisplayFeed = registerSettingsFeed(server, displayFeed, settings);
+  let disposed = false;
   const applySettings = (state: Awaited<ReturnType<typeof settings.read>>) => {
-    if (state.status === "ready") setHideHelperAgents(state.values.hideHelperAgents);
+    // A read that resolves after unload must not apply.
+    if (disposed || state.status !== "ready") return;
+    const hide = state.values.hideHelperAgents ?? true;
+    if (typeof hide === "boolean" && setHideHelperAgents(hide)) markIndexStale();
   };
   // A change pushed while the first read is in flight is newer than what that read returns.
   let pushed = false;
@@ -42,6 +46,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(attachSearch, ({ query }) => searchAttachments(query));
   server.handle(attachItem, (input) => attachItemFor(input));
   return async () => {
+    disposed = true;
     stopDisplayFeed();
     removeTools();
     removeSettingsListener();

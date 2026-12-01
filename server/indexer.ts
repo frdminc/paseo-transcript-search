@@ -212,6 +212,14 @@ function refreshCounters(): void {
   };
 }
 
+/**
+ * Marks the index as behind, so the next ranked search asks for a sync. It opens nothing: a host that
+ * only runs literal searches must not get an index because a setting changed.
+ */
+export function markIndexStale(): void {
+  stale = true;
+}
+
 /** Asks for a sync; coalesced with a run in progress and throttled to one per interval. */
 export function requestSync(reason: string): void {
   if (stopping) return;
@@ -272,7 +280,7 @@ async function runOnce(reason: string): Promise<void> {
   lastError = null;
   stale = false;
 
-  const census = await loadCensusRecords();
+  const census = await loadCensusRecords({ includeHelpers: true });
   if (stopping) return;
   const lookup = buildWorkspaceLookup(census.workspaces);
   const projects = new Map(census.projects.map((project) => [project.projectId, project]));

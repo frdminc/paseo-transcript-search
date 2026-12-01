@@ -69,7 +69,7 @@ const AgentRecordSchema = z.object({
   archivedAt: z.string().nullable().optional(),
   internal: z.boolean().optional(),
   // Agent labels, not the workspace labels above: a plugin marks the helpers it spawns here.
-  labels: z.record(z.string(), z.unknown()).optional(),
+  labels: z.record(z.string(), z.unknown()).nullish(),
   config: z.object({ model: z.string().nullable().optional() }).optional(),
   runtimeInfo: z.object({ model: z.string().nullable().optional() }).optional(),
   persistence: z
@@ -97,6 +97,7 @@ export function clearCensusCaches(): void {
   workspaceFile = null;
   projectFile = null;
   agentFiles.clear();
+  hideHelpers = true;
 }
 
 function isMissing(error: unknown): boolean {
@@ -201,16 +202,23 @@ async function listDirectory(path: string): Promise<Dirent[]> {
 const HELPER_LABELS: ReadonlyArray<readonly [key: string, value: string]> = [["herald.role", "summarizer"]];
 let hideHelpers = true;
 
-export function setHideHelperAgents(hide: boolean): void {
+/** Applies the setting; true when that changed which records are listed. */
+export function setHideHelperAgents(hide: boolean): boolean {
+  if (hide === hideHelpers) return false;
   hideHelpers = hide;
+  return true;
 }
 
 function isHiddenHelper(record: AgentRecord): boolean {
   return hideHelpers && HELPER_LABELS.some(([key, value]) => record.labels?.[key] === value);
 }
 
-/** Every stored agent record, archived ones included, internal and (by default) helper agents excluded. */
-export async function loadAgentRecords(): Promise<AgentRecord[]> {
+/**
+ * Every stored agent record, archived ones included, internal and (by default) helper agents excluded.
+ * Only the search index passes `includeHelpers`: it holds helpers too, so the setting applies at once
+ * in both directions, and every ranked search is narrowed to the listed records when it runs.
+ */
+export async function loadAgentRecords({ includeHelpers = false } = {}): Promise<AgentRecord[]> {
   const root = join(paseoHome(), "agents");
   const seen = new Set<string>();
   const records: AgentRecord[] = [];
@@ -233,7 +241,7 @@ export async function loadAgentRecords(): Promise<AgentRecord[]> {
         continue;
       }
       agentFiles.set(path, cached);
-      if (cached.value && !cached.value.internal && !isHiddenHelper(cached.value)) records.push(cached.value);
+      if (cached.value && !cached.value.internal && (includeHelpers || !isHiddenHelper(cached.value))) records.push(cached.value);
     }
   }
   for (const path of [...agentFiles.keys()]) {
@@ -305,11 +313,11 @@ export interface CensusRecords {
 }
 
 /** The raw daemon records the census and the search index are both built from. */
-export async function loadCensusRecords(): Promise<CensusRecords> {
+export async function loadCensusRecords(options: { includeHelpers?: boolean } = {}): Promise<CensusRecords> {
   const [workspaces, projects, agents] = await Promise.all([
     readWorkspaces(),
     readProjects(),
-    loadAgentRecords(),
+    loadAgentRecords(options),
   ]);
   return { workspaces, projects, agents };
 }
