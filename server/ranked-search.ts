@@ -95,10 +95,7 @@ export function rankedSearch(
 ): SearchOutput {
   const startedAt = Date.now();
   const db = handle.db;
-  // The index holds more than a search may show (hidden helpers, sessions removed since the last sync),
-  // and a caller may name any id: only listed records are queried, as in grep mode.
-  const requested = input.agentIds ?? [...records.keys()];
-  const ids = JSON.stringify(requested.filter((id) => records.has(id)));
+  const ids = JSON.stringify(input.agentIds);
   const terms = tokenizeQuery(input.query);
   const base: SearchOutput = {
     matches: [],
@@ -114,7 +111,7 @@ export function rankedSearch(
       (db.prepare(SEARCHABLE_SQL).all(ids) as { agent_id: string }[]).map((row) => row.agent_id),
     );
     base.searchedAgents = searchable.size;
-    base.unsearchableAgents = requested.filter((id) => !searchable.has(id));
+    base.unsearchableAgents = input.agentIds.filter((id) => !searchable.has(id));
 
     const andExpression = buildMatchExpression(terms, { operator: "AND", prefixLast: true });
     const orExpression = buildMatchExpression(terms, { operator: "OR", prefixLast: true });

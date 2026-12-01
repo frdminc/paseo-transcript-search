@@ -132,7 +132,12 @@ async function dispatch(input: SearchInput, signal: AbortSignal): Promise<Search
   if (signal.aborted) {
     return emptyResult({ error: { code: "superseded", message: "A newer search replaced this one." } });
   }
-  return { ...rankedSearch(input, handle, records), index: getIndexStatus() };
+  // The index holds more than a search may show (hidden helpers, sessions removed since the last sync),
+  // and a caller may name any id: only listed records are queried, as in grep mode.
+  const agentIds = input.agentIds?.filter((id) => records.has(id)) ?? [...records.keys()];
+  const unlisted = input.agentIds?.filter((id) => !records.has(id)) ?? [];
+  const result = rankedSearch({ ...input, agentIds }, handle, records);
+  return { ...result, unsearchableAgents: [...unlisted, ...result.unsearchableAgents], index: getIndexStatus() };
 }
 
 function compareByActivity(a: AgentRecord, b: AgentRecord): number {
