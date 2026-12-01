@@ -44,13 +44,14 @@ function unwrapToolOutput(text: string): string {
   return text;
 }
 
-/** Claude tool calls read `Name {json}`; Codex calls read `name {json}`. */
+/** Claude tool calls read `Name {json}`; Codex and Antigravity calls read `name {json}`. */
 function splitToolName(text: string): { tool?: string; text: string } {
   const match = /^([A-Za-z][\w.:-]{0,60}) ([[{].*)$/s.exec(text);
   return match ? { tool: match[1], text: match[2] ?? "" } : { text };
 }
 
-const INPUT_FIELDS = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "description", "prompt"];
+// The capitalized names are Antigravity's.
+const INPUT_FIELDS = ["command", "cmd", "CommandLine", "file_path", "path", "Path", "pattern", "query", "Query", "url", "Url", "description", "prompt", "Prompt"];
 
 /** A tool call's input as the one field a person would read: the command, the file, the pattern. */
 export function summarizeToolInput(json: string): string {
@@ -70,6 +71,14 @@ export function summarizeToolInput(json: string): string {
   return json;
 }
 
+/** Antigravity records the calls of one turn together, one per line: summarize each. */
+function summarizeToolCalls(text: string): { tool: string; text: string } | null {
+  const [first, ...rest] = text.split("\n").map(splitToolName);
+  if (!first?.tool || rest.length === 0 || rest.some((call) => !call.tool)) return null;
+  const others = rest.map((call) => `${call.tool} ${summarizeToolInput(call.text)}`);
+  return { tool: first.tool, text: [summarizeToolInput(first.text), ...others].join("; ") };
+}
+
 function toRaw(line: number, rawLine: string, provider: string): Raw | null {
   const extracted = classifyLine(rawLine, provider);
   if (!extracted || extracted.role === "other") return null;
@@ -77,9 +86,10 @@ function toRaw(line: number, rawLine: string, provider: string): Raw | null {
   if (!text) return null;
   let tool: string | undefined;
   if (extracted.role === "tool") {
-    const split = splitToolName(text);
+    const batch = provider === "antigravity" ? summarizeToolCalls(text) : null;
+    const split = batch ?? splitToolName(text);
     tool = split.tool;
-    text = (tool ? summarizeToolInput(split.text) : unwrapToolOutput(split.text)).trim();
+    text = (batch ? batch.text : tool ? summarizeToolInput(split.text) : unwrapToolOutput(split.text)).trim();
     if (!text) return null;
   }
   return { line, role: extracted.role, text, ...(extracted.timestamp ? { timestamp: extracted.timestamp } : {}), ...(tool ? { tool } : {}) };

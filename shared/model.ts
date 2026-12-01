@@ -458,6 +458,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   kilo: "Kilo",
   copilot: "Copilot",
   gemini: "Gemini",
+  antigravity: "Antigravity",
   opencode: "OpenCode",
   omp: "OMP",
   pi: "Pi",

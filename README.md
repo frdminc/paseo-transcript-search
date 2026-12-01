@@ -69,11 +69,13 @@ Transcripts stay on their own hosts; only matching lines and short excerpts reac
 
 OpenCode keeps its sessions in a SQLite database rather than transcript files, so each OpenCode session is exported to a JSONL file when its history is loaded, read from either OpenCode's current tables or its legacy ones. Every search checks the export against the session's stored rows and rebuilds it when anything changed, edits included; the export keeps the prompts, the assistant's replies and tool calls with their output, and leaves out reasoning and injected context.
 
+Antigravity conversations are read from their JSONL logs, with the subagents each conversation invoked. The word index covers what you and the agents said; the model's reasoning is never shown as something an agent said.
+
 **Settings → Plugins → Transcript Search → Display** hides the sidebar row (⌘K and `/recall` still work) and clears recent searches.
 
 ## Data and access
 
-Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
+Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
 
 ## Development
 
