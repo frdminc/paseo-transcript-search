@@ -33,6 +33,7 @@ Open **Transcript Search** from the sidebar, choose **Search all session transcr
 - **Archived sessions ask first.** Opening one offers **Restore and open**, and says that the conversation itself is unchanged.
 - **Filters**: host, project, provider, label, date and status (active or archived). Inside the field, **Aa** matches case and **.\*** takes a regular expression. Both search for the exact text, so `webhook retry` must appear as written. Best match ranks by the index, which ignores case, so **Aa** is off under Best match, and choosing Best match turns off **.\***.
 - **Recent searches** wait under an empty field. They stay on this device.
+- **Helper agents are left out.** Sessions another plugin starts for its own bookkeeping, such as Herald's summaries, stay out of the history and the results. To include them, turn off **Hide helper agents** under **Settings → Plugins → Transcript Search → Display**.
 
 ![Typing idempotency, walking the matches with the arrow keys while the preview follows, then searching duplicate webhook and pressing Enter on the archived session it finds: the Restore this session? dialog](docs/media/transcript-search-flow.gif)
 
