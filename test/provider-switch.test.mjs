@@ -41,7 +41,11 @@ test("a chat that switched from Claude to Codex is searched, indexed and preview
       { type: "user", message: { role: "user", content: "Sketch the quince ledger" } },
       { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The quince ledger keeps one row per jar." }] } },
     ]);
-    await write(join(process.env.CODEX_HOME, "sessions", "2026", "10", "01", "rollout-2026-10-01T00-00-00-thread-2.jsonl"), [
+    const providerHome = join(root, "provider-codex");
+    await write(join(process.env.PASEO_HOME, "config.json"), [{
+      agents: { providers: { codex: { env: { CODEX_HOME: providerHome } } } },
+    }]);
+    await write(join(providerHome, "sessions", "2026", "10", "01", "rollout-2026-10-01T00-00-00-thread-2.jsonl"), [
       { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Add the plum export" }] } },
       { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "The plum export writes CSV." }] } },
     ]);
@@ -80,8 +84,61 @@ test("a chat that switched from Claude to Codex is searched, indexed and preview
     assert.equal(ranked.mode, "ranked");
     const indexed = (ranked.matches[0]?.snippets ?? []).map((snippet) => `${snippet.fileName} ${snippet.role}`).sort();
     assert.deepEqual(indexed, ["claude-1.jsonl assistant", "claude-1.jsonl user"], "the index holds the Claude half, parsed as Claude");
+    const codex = await invoke("agents-history.search", { query: "plum", mode: "ranked", agentIds: ["switched"] });
+    assert.equal(codex.mode, "ranked");
+    assert.equal(codex.matches[0]?.snippets.length, 2, "both messages in the provider home are indexed");
   } finally {
     await cleanup?.();
+    for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex transcript lookup uses the provider home, prefers it on duplicates, and falls back on malformed config", async () => {
+  const root = await mkdtemp(join(tmpdir(), "paseo-codex-home-test-"));
+  const keys = ["PASEO_HOME", "CODEX_HOME"];
+  const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+  const paseoHome = join(root, "paseo");
+  const providerHome = join(root, "provider-codex");
+  const processHome = join(root, "process-codex");
+  process.env.PASEO_HOME = paseoHome;
+  process.env.CODEX_HOME = processHome;
+  const rollout = (home, area, id) => join(home, area, "2026", "10", "01", `rollout-2026-10-01T00-00-00-${id}.jsonl`);
+  const writeRollout = async (file, text) => {
+    await mkdir(join(file, ".."), { recursive: true });
+    await writeFile(file, JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }) + "\n");
+  };
+  let resolver;
+  try {
+    await mkdir(paseoHome, { recursive: true });
+    await writeFile(join(paseoHome, "config.json"), JSON.stringify({
+      agents: { providers: { codex: { env: { CODEX_HOME: providerHome } } } },
+    }));
+    const providerLive = rollout(providerHome, "sessions", "thread-live");
+    const providerArchived = rollout(providerHome, "archived_sessions", "thread-archived");
+    const processDuplicate = rollout(processHome, "sessions", "thread-live");
+    await writeRollout(providerLive, "the provider home copy");
+    await writeRollout(providerArchived, "the archived provider home copy");
+    await writeRollout(processDuplicate, "the process home duplicate");
+    const processOnly = rollout(processHome, "archived_sessions", "thread-process-fallback");
+    await writeRollout(processOnly, "the process home fallback");
+
+    resolver = await load("server/transcripts.ts");
+    const resolve = (id) => resolver.resolveTranscripts({
+      id, provider: "codex", cwd: "/fixture", persistence: { sessionId: id, nativeHandle: id },
+    });
+    const live = await resolve("thread-live");
+    assert.deepEqual(live.files.map((file) => file.path), [providerLive], "the configured provider home wins when the same rollout exists in process CODEX_HOME");
+    const archived = await resolve("thread-archived");
+    assert.deepEqual(archived.files.map((file) => file.path), [providerArchived], "archived Codex rollouts are resolved from the configured provider home");
+
+    assert.deepEqual((await resolve("thread-process-fallback")).files.map((file) => file.path), [processOnly]);
+    await writeFile(join(paseoHome, "config.json"), "{ malformed");
+    resolver.clearTranscriptCaches();
+    const fallback = await resolve("thread-process-fallback");
+    assert.deepEqual(fallback.files.map((file) => file.path), [processOnly], "malformed Paseo config falls back to process CODEX_HOME");
+  } finally {
+    resolver?.clearTranscriptCaches();
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await rm(root, { recursive: true, force: true });
   }
