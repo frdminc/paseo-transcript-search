@@ -1,7 +1,8 @@
 import { createReadStream, type Dirent } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { paseoHome } from "./paseo-home";
 import type { TranscriptReason } from "../shared/contracts";
 import type { AgentRecord } from "./census";
 import { opencodeTranscriptKey, resolveOpencodeTranscript, clearOpencodeCaches } from "./opencode";
@@ -222,7 +223,15 @@ async function walkRollouts(root: string, byId: Map<string, string[]>): Promise<
   const queue = [root];
   while (queue.length > 0) {
     const directory = queue.shift() as string;
-    for (const entry of await listDirectory(directory)) {
+    let entries: Dirent[];
+    try {
+      entries = await listDirectory(directory);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") continue;
+      throw error;
+    }
+    for (const entry of entries) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         queue.push(path);
@@ -235,10 +244,30 @@ async function walkRollouts(root: string, byId: Map<string, string[]>): Promise<
   }
 }
 
+// Provider environment overrides apply to the Codex child process, not the plugin host.
+// Read only on rollout index rebuilds and never log or retain the daemon configuration.
+async function providerCodexHome(): Promise<string | null> {
+  try {
+    const config = JSON.parse((await readFile(join(paseoHome(), "config.json"), "utf8")).replace(/^\uFEFF/, ""));
+    const home = config?.agents?.providers?.codex?.env?.CODEX_HOME;
+    return typeof home === "string" && isAbsolute(home) ? resolve(home) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function buildRolloutIndex(): Promise<FileIndex> {
   const byId = new Map<string, string[]>();
-  await walkRollouts(join(codexHome(), "sessions"), byId);
-  await walkRollouts(join(codexHome(), "archived_sessions"), byId);
+  const provider = await providerCodexHome();
+  const fallback = resolve(codexHome());
+  for (const home of new Set(provider ? [provider, fallback] : [fallback])) {
+    const local = new Map<string, string[]>();
+    for (const area of ["sessions", "archived_sessions"]) {
+      await walkRollouts(join(home, area), local);
+    }
+    // A migration may leave a copy of a thread in both homes. Keep the provider's copy.
+    for (const [id, paths] of local) if (!byId.has(id)) byId.set(id, paths);
+  }
   return { builtAt: Date.now(), byId };
 }
 

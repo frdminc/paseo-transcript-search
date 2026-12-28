@@ -82,6 +82,8 @@ Antigravity conversations are read from their JSONL logs, with the subagents eac
 
 Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
 
+For Codex, the plugin reads `$PASEO_HOME/config.json` to find an absolute `agents.providers.codex.env.CODEX_HOME` path. It looks for active and archived threads there first, then checks the daemon's `CODEX_HOME` (default `~/.codex`) for older threads. If both locations contain the same thread, the provider's copy wins.
+
 ## Development
 
 ```sh
