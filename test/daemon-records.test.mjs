@@ -29,7 +29,7 @@ async function start(version, daemon) {
     if (version !== "0.23.0") return { paseo: daemon, close() {} };
     let open = true;
     const guard = (group) => ({ list: async (options) => { if (!open) throw new Error("This call has ended."); return daemon[group].list(options); } });
-    return { paseo: { agents: guard("agents"), workspaces: guard("workspaces"), projects: guard("projects") }, close() { open = false; } };
+    return { paseo: { agents: { ...guard("agents"), ref: daemon.agents.ref }, workspaces: guard("workspaces"), projects: guard("projects") }, close() { open = false; } };
   };
   const invoke = async (name, input = {}) => {
     const { contract, callback } = handlers.get(name);
@@ -50,7 +50,7 @@ async function start(version, daemon) {
   return { cleanup, invoke, sync, found };
 }
 
-async function isolated(run) {
+async function isolated(run, extraWorkspaces = []) {
   const root = await mkdtemp(join(tmpdir(), "paseo-daemon-records-"));
   const previous = Object.fromEntries(KEYS.map((key) => [key, process.env[key]]));
   process.env.PASEO_HOME = join(root, "paseo");
@@ -70,7 +70,7 @@ async function isolated(run) {
     await json(paths.transcript(id), 0);
     await writeFile(paths.transcript(id), `${JSON.stringify({ type: "user", message: { role: "user", content: `quince note from ${id}` } })}\n`);
   };
-  const workspaces = [{ workspaceId: "w1", projectId: "p1", cwd: "/fixture", title: "Jam", branch: "feat/jam" }, { workspaceId: "w2", projectId: "p1", cwd: "/old", title: "Old jam", branch: "feat/old", archivedAt: "2026-10-02T00:00:00Z" }];
+  const workspaces = [{ workspaceId: "w1", projectId: "p1", cwd: "/fixture", title: "Jam", branch: "feat/jam" }, { workspaceId: "w2", projectId: "p1", cwd: "/old", title: "Old jam", branch: "feat/old", archivedAt: "2026-10-02T00:00:00Z" }, ...extraWorkspaces];
   const projects = [{ projectId: "p1", rootPath: "/fixture", displayName: "orchard" }];
   for (const at of [join(process.env.PASEO_HOME, "daemon", "projects"), join(process.env.PASEO_HOME, "projects")]) {
     await json(join(at, "workspaces.json"), workspaces);
@@ -86,7 +86,7 @@ async function isolated(run) {
     try { return { files: db.prepare("SELECT agent_id FROM files ORDER BY agent_id").all().map((row) => row.agent_id), agents: db.prepare("SELECT id FROM agents ORDER BY id").all().map((row) => row.id) }; } finally { db.close(); }
   };
   try {
-    await run({ agent, paths, migrate, rows });
+    await run({ root, agent, paths, migrate, rows });
   } finally {
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     await rm(root, { recursive: true, force: true });
@@ -97,6 +97,34 @@ async function isolated(run) {
 async function once(version, daemon, check = () => {}) {
   const plugin = await start(version, daemon);
   try { const status = await plugin.sync(); await check(plugin, status); return status; } finally { await plugin.cleanup(); }
+}
+
+/**
+ * Runs the plugin the way Paseo does: from a file inside its server package, next to the client that
+ * package uses. `connect` stands in for that client's connection and gets the endpoint and the options.
+ */
+async function insidePaseo(root, connect, run) {
+  const at = join(root, "node_modules", "@getpaseo");
+  const module = async (name, exports, source) => {
+    await mkdir(join(at, name), { recursive: true });
+    await writeFile(join(at, name, "package.json"), JSON.stringify({ name: `@getpaseo/${name}`, version: "0.0.0", exports }));
+    await writeFile(join(at, name, "index.js"), source);
+  };
+  await module("server", { "./daemon-files": "./index.js" }, "exports.readDaemonInstance = (home) => globalThis.fakePaseo.instance(home);");
+  await module("client", { ".": "./index.js", "./node": "./index.js" }, "exports.createHostClient = (...args) => globalThis.fakePaseo.client(...args); exports.createPaseoApi = (client) => client.api;");
+  const entry = join(at, "server", "plugin-process.js");
+  await writeFile(entry, "");
+  const state = { opened: 0, closed: 0 };
+  const argv = process.argv[1];
+  process.argv[1] = entry;
+  globalThis.fakePaseo = {
+    instance: async (home) => { assert.equal(home, process.env.PASEO_HOME); return { listen: "127.0.0.1:1", ownerEndpoint: "/run/owner.sock" }; },
+    client(endpoint, options) {
+      assert.equal(endpoint, "/run/owner.sock");
+      return { api: connect(options), async connect() { state.opened++; if (state.refuse) throw new Error("connection refused"); }, async close() { state.closed++; } };
+    },
+  };
+  try { await run(state); } finally { process.argv[1] = argv; delete globalThis.fakePaseo; }
 }
 
 const both = { files: ["a1", "a2"], agents: ["a1", "a2"] };
@@ -162,6 +190,54 @@ for (const version of ["0.22.4", "0.23.0"]) {
     await agent("a2", { providerUnavailable: true });
     await once(version, fakeDaemon());
     assert.deepEqual(rows(), both);
+  }));
+}
+
+for (const version of ["0.22.4", "0.23.0"]) {
+  test(`${version}: chats without a project are listed, searchable and restorable`, () => isolated(async ({ root, agent, rows }) => {
+    const [a1, a2, a3, missing] = [1, 2, 3, 9].map((n) => `00000000-0000-4000-8000-00000000000${n}`);
+    await agent(a1);
+    await agent(a2, { workspaceId: "w3", cwd: "/loose" });
+    await agent(a3, { workspaceId: "w4", cwd: "/gone", archivedAt: "2026-10-03T00:00:00Z" });
+    const reloaded = [];
+    // The client Paseo hands a plugin can't say that it knows chats without a project, so it doesn't find them by ID either.
+    const plain = fakeDaemon();
+    plain.agents.ref = (id) => ({ refresh: async () => null, reload: async () => { reloaded.push(id); return null; } });
+    await insidePaseo(root, (options) => fakeDaemon({ projectless: options.capabilities?.projectless_workspaces === true }), async (state) => {
+      await once(version, plain, async (plugin) => {
+        assert.deepEqual(rows().agents, [a1, a2, a3]);
+        assert.deepEqual(await plugin.found("quince", [a1, a2, a3]), [a1, a2, a3]);
+        const { agents, workspaces } = await plugin.invoke("agents-history.list");
+        assert.deepEqual(agents.map(({ id, workspaceId }) => [id, workspaceId]), [[a1, "w1"], [a2, "w3"], [a3, null]]);
+        assert.deepEqual(workspaces.filter(({ projectId }) => projectId === null).map(({ workspaceId, displayName }) => [workspaceId, displayName]), [["w3", "Loose"]]);
+        await plugin.invoke("agents-history.restore-agent", { agentId: a3 });
+        await plugin.invoke("agents-history.restore-agent", { agentId: a2 });
+        await assert.rejects(plugin.invoke("agents-history.restore-agent", { agentId: missing }), /no longer exists/);
+        assert.deepEqual(reloaded, [a3], "only the archived one is reloaded");
+      });
+      assert.ok(state.opened > 0);
+      assert.equal(state.closed, state.opened, "no connection is left open");
+      // Without its own connection the plugin still lists what Paseo's client gives it, and forgets nothing.
+      state.refuse = true;
+      await once(version, plain, async (plugin, status) => {
+        assert.equal(status.lastError, null);
+        assert.deepEqual(rows(), { files: [a1, a2, a3], agents: [a1, a2, a3] });
+        assert.deepEqual((await plugin.invoke("agents-history.list")).agents.map(({ id }) => id), [a1]);
+      });
+      assert.equal(state.closed, state.opened);
+    });
+  }, [{ workspaceId: "w3", projectId: null, cwd: "/loose", title: "Loose" }, { workspaceId: "w4", projectId: null, cwd: "/gone", title: "Gone", archivedAt: "2026-10-03T00:00:00Z" }]));
+
+  test(`${version}: a list that fails on the plugin's own connection is an error, not a shorter list`, () => isolated(async ({ root, agent, rows }) => {
+    await agent("a1");
+    await agent("a2");
+    await once(version, fakeDaemon());
+    await insidePaseo(root, () => fakeDaemon({ before(what) { if (what === "agents") throw new Error("daemon went away"); } }), async (state) => {
+      const status = await once(version, fakeDaemon());
+      assert.match(status.lastError ?? "", /daemon went away/);
+      assert.deepEqual(rows(), both);
+      assert.equal(state.closed, state.opened);
+    });
   }));
 }
 

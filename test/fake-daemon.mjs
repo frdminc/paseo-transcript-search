@@ -5,7 +5,8 @@ import { join } from "node:path";
  * The part of Paseo's client API the plugin lists with, answering from records a test wrote under
  * `$PASEO_HOME/daemon`. Paseo's own `agents/` and `projects/` files do not exist, as on 0.23.
  * Shapes and rules follow Paseo 0.22.4 and 0.23.0: pages of at most 200, archived workspaces only as
- * their agents' placement, no `previousSessions`, no internal agents.
+ * their agents' placement, no `previousSessions`, no internal agents. Chats and workspaces without a
+ * project are left out unless the client said it knows them (`projectless`).
  */
 const list = async (path) => {
   try { return JSON.parse(await readFile(path, "utf8")); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
@@ -26,7 +27,7 @@ function page(entries, { limit = 200, cursor } = {}) {
   return { requestId: "r", entries: entries.slice(start, end), pageInfo: { hasMore, nextCursor: hasMore ? String(end) : null, prevCursor: cursor ?? null } };
 }
 
-export function fakeDaemon({ pageSize = 200, before = () => {} } = {}) {
+export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = false } = {}) {
   const root = () => join(process.env.PASEO_HOME, "daemon");
   const projectsOf = () => list(join(root(), "projects", "projects.json"));
   const workspacesOf = () => list(join(root(), "projects", "workspaces.json"));
@@ -38,6 +39,7 @@ export function fakeDaemon({ pageSize = 200, before = () => {} } = {}) {
         const [records, workspaces, projects] = await Promise.all([agentRecords(root()), workspacesOf(), projectsOf()]);
         const entries = records
           .filter((record) => !record.internal && (options.filter?.includeArchived || !record.archivedAt) && (options.includeBackground || !record.background))
+          .filter((record) => projectless || workspaces.find((candidate) => candidate.workspaceId === record.workspaceId)?.projectId !== null)
           .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
           .map((record) => {
             const workspace = workspaces.find((candidate) => candidate.workspaceId === record.workspaceId);
@@ -49,7 +51,7 @@ export function fakeDaemon({ pageSize = 200, before = () => {} } = {}) {
                 status: record.lastStatus ?? "closed", title: record.title ?? null, labels: record.labels ?? {}, archivedAt: record.archivedAt ?? null,
                 persistence: record.providerUnavailable ? null : record.persistence ?? null,
               },
-              project: workspace && {
+              project: workspace?.projectId === null ? null : workspace && {
                 projectKey: workspace.projectId ?? "p0", projectName: project?.customName ?? project?.displayName ?? "fixture",
                 workspaceName: workspace.title ?? workspace.branch ?? "fixture",
                 checkout: { cwd: workspace.cwd, isGit: true, currentBranch: workspace.branch ?? null, remoteUrl: null, worktreeRoot: workspace.cwd, isPaseoOwnedWorktree: false, mainRepoRoot: project?.rootPath ?? null },
@@ -63,7 +65,7 @@ export function fakeDaemon({ pageSize = 200, before = () => {} } = {}) {
       async list(options = {}) {
         await before("workspaces", options);
         const projects = await projectsOf();
-        return page((await workspacesOf()).filter((record) => !record.archivedAt).map((record) => {
+        return page((await workspacesOf()).filter((record) => !record.archivedAt && (projectless || record.projectId !== null)).map((record) => {
           const project = projects.find((candidate) => candidate.projectId === record.projectId);
           return {
             id: record.workspaceId, projectId: record.projectId ?? null, projectDisplayName: project?.displayName ?? null, projectRootPath: project?.rootPath ?? null,
