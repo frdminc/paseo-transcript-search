@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { DatabaseSync } from "node:sqlite";
 
@@ -11,7 +12,7 @@ const require = createRequire(import.meta.url);
 
 async function load(entry) {
   const built = await build({
-    entryPoints: [entry],
+    stdin: { contents: `export * from "./${entry}"; import * as all from "./${entry}"; export default all.default; export { connectDaemon } from "./server/daemon";`, resolveDir: process.cwd(), loader: "ts" },
     bundle: true,
     write: false,
     platform: "node",
@@ -36,8 +37,8 @@ test("ranked FTS5 search finds CJK words mid-sentence, mixed CJK+Latin text, and
     process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
     process.env.CODEX_HOME = join(root, "codex");
 
-    const agentsDir = join(process.env.PASEO_HOME, "agents", "fixture");
-    const projectsDir = join(process.env.PASEO_HOME, "projects");
+    const agentsDir = join(process.env.PASEO_HOME, "daemon", "agents", "fixture");
+    const projectsDir = join(process.env.PASEO_HOME, "daemon", "projects");
     const claudeDir = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     await mkdir(agentsDir, { recursive: true });
     await mkdir(projectsDir, { recursive: true });
@@ -83,7 +84,7 @@ test("ranked FTS5 search finds CJK words mid-sentence, mixed CJK+Latin text, and
       JSON.stringify({ type: "user", message: { role: "user", content: "重新配置测试环境" } }) + "\n",
     );
 
-    const indexer = await load("server/indexer.ts");
+    const indexer = await load("server/indexer.ts"); indexer.connectDaemon(fakeDaemon());
     stopIndexer = indexer.stopIndexer;
     const { rankedSearch } = await load("server/ranked-search.ts");
     const { CJK_SEP } = await load("server/fts-query.ts");
@@ -180,7 +181,7 @@ test("a version2 cache is rebuilt from unchanged transcripts with CJK tokenizati
     process.env.PASEO_AGENTS_HISTORY_DB = join(root, "old.sqlite");
     process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
     process.env.CODEX_HOME = join(root, "codex");
-    const agents = join(process.env.PASEO_HOME, "agents", "fixture");
+    const agents = join(process.env.PASEO_HOME, "daemon", "agents", "fixture");
     const transcripts = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     await mkdir(agents, { recursive: true }); await mkdir(transcripts, { recursive: true });
     await writeFile(join(agents, "old.json"), JSON.stringify({ id: "old", provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", persistence: { sessionId: "old" } }));
@@ -191,7 +192,7 @@ test("a version2 cache is rebuilt from unchanged transcripts with CJK tokenizati
     old.prepare("INSERT INTO old_chunks VALUES (?)").run(text);
     assert.equal(old.prepare("SELECT count(*) AS count FROM old_chunks WHERE old_chunks MATCH ?").get('"重试"').count, 0);
     old.close();
-    const indexer = await load("server/indexer.ts"); stop = indexer.stopIndexer;
+    const indexer = await load("server/indexer.ts"); indexer.connectDaemon(fakeDaemon()); stop = indexer.stopIndexer;
     const { rankedSearch } = await load("server/ranked-search.ts");
     const handle = indexer.getIndexHandle(); assert.ok(handle);
     assert.equal(handle.db.prepare("PRAGMA user_version").get().user_version, 4);

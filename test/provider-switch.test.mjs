@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
@@ -15,8 +16,7 @@ async function load(entry) {
   return module.exports;
 }
 
-// Paseo 0.19 keeps one chat across a provider switch: the agent record names the new provider in
-// `provider` and `persistence`, and the session it left in `previousSessions`.
+// Paseo keeps one chat across a provider switch and lists only the session it is on now.
 test("a chat that switched from Claude to Codex is searched, indexed and previewed in both halves", async () => {
   const root = await mkdtemp(join(tmpdir(), "paseo-switch-test-"));
   const keys = ["PASEO_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PASEO_AGENTS_HISTORY_DB"];
@@ -28,14 +28,14 @@ test("a chat that switched from Claude to Codex is searched, indexed and preview
   const write = async (file, lines) => { await mkdir(join(file, ".."), { recursive: true }); await writeFile(file, lines.map((line) => JSON.stringify(line)).join("\n") + "\n"); };
   let cleanup;
   try {
-    await write(join(process.env.PASEO_HOME, "agents", "bucket", "switched.json"), [{
-      id: "switched", provider: "codex", cwd: "/fixture", workspaceId: "workspace-1", title: "Orchard ledger",
+    const record = (provider, sessionId) => write(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", "switched.json"), [{
+      id: "switched", provider, cwd: "/fixture", workspaceId: "workspace-1", title: "Orchard ledger",
       createdAt: "2026-10-01T00:00:00Z", lastStatus: "idle",
-      persistence: { provider: "codex", sessionId: "thread-2", nativeHandle: "thread-2" },
-      previousSessions: [{ provider: "claude", sessionId: "claude-1", metadata: { credential: "MUST-NOT-RETURN" } }],
+      persistence: { provider, sessionId, nativeHandle: sessionId, metadata: { credential: "MUST-NOT-RETURN" } },
     }]);
-    await write(join(process.env.PASEO_HOME, "projects", "projects.json"), [[]]);
-    await write(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [[{ workspaceId: "workspace-1", cwd: "/fixture" }]]);
+    await record("claude", "claude-1");
+    await write(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), [[]]);
+    await write(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [[{ workspaceId: "workspace-1", cwd: "/fixture" }]]);
     const claudeFile = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture", "claude-1.jsonl");
     await write(claudeFile, [
       { type: "user", message: { role: "user", content: "Sketch the quince ledger" } },
@@ -50,13 +50,32 @@ test("a chat that switched from Claude to Codex is searched, indexed and preview
       { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "The plum export writes CSV." }] } },
     ]);
 
-    const handlers = new Map();
-    const server = await load("index.server.ts");
-    cleanup = server.default({ before() { return () => {}; }, registerSettings() { return {
-      read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
-      subscribe() { return () => {}; },
-    }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-    const invoke = async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), {})); };
+    let invoke;
+    const start = async () => {
+      await cleanup?.();
+      const handlers = new Map();
+      const server = await load("index.server.ts");
+      cleanup = server.default({ before() { return () => {}; }, registerSettings() { return {
+        read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
+        subscribe() { return () => {}; },
+      }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
+      invoke = async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() })); };
+    };
+    const indexed = async () => {
+      await invoke("agents-history.search", { query: "quince", mode: "ranked", agentIds: ["switched"] });
+      for (let attempt = 0; ; attempt++) {
+        const status = await invoke("agents-history.index-status", {});
+        if (status.lastRunAt && status.state === "idle" && !status.stale) return;
+        if (attempt > 200) throw new Error("the index did not settle");
+        await delay(50);
+      }
+    };
+    // Paseo names only the current session, so the index is what knows the half before the switch.
+    await start();
+    await indexed();
+    await record("codex", "thread-2");
+    await start();
+    await indexed();
 
     const census = await invoke("agents-history.list", {});
     assert.equal(census.agents[0].transcript.fileCount, 2, "both provider sessions are this chat's transcript");
@@ -73,20 +92,23 @@ test("a chat that switched from Claude to Codex is searched, indexed and preview
     const current = await invoke("transcript-search.excerpt", { agentId: "switched" });
     assert.ok(current.messages.some((message) => message.text === "The plum export writes CSV."), "without a file name the preview reads the session the chat is on now");
 
-    await invoke("agents-history.search", { query: "quince", mode: "ranked", agentIds: ["switched"] });
-    for (let attempt = 0; ; attempt++) {
-      const status = await invoke("agents-history.index-status", {});
-      if (status.lastRunAt && status.state === "idle" && !status.stale) break;
-      if (attempt > 200) throw new Error("the index did not settle");
-      await delay(50);
-    }
     const ranked = await invoke("agents-history.search", { query: "quince", mode: "ranked", agentIds: ["switched"] });
     assert.equal(ranked.mode, "ranked");
-    const indexed = (ranked.matches[0]?.snippets ?? []).map((snippet) => `${snippet.fileName} ${snippet.role}`).sort();
-    assert.deepEqual(indexed, ["claude-1.jsonl assistant", "claude-1.jsonl user"], "the index holds the Claude half, parsed as Claude");
+    const halves = (ranked.matches[0]?.snippets ?? []).map((snippet) => `${snippet.fileName} ${snippet.role}`).sort();
+    assert.deepEqual(halves, ["claude-1.jsonl assistant", "claude-1.jsonl user"], "the index holds the Claude half, parsed as Claude");
     const codex = await invoke("agents-history.search", { query: "plum", mode: "ranked", agentIds: ["switched"] });
     assert.equal(codex.mode, "ranked");
     assert.equal(codex.matches[0]?.snippets.length, 2, "both messages in the provider home are indexed");
+
+    // Back to the first provider in a new session: all three parts stay one chat.
+    await write(join(claudeFile, "..", "claude-3.jsonl"), [{ type: "user", message: { role: "user", content: "Label the damson jars" } }]);
+    await record("claude", "claude-3");
+    await start();
+    await indexed();
+    const rejoined = await invoke("agents-history.list", {});
+    assert.equal(rejoined.agents[0].transcript.fileCount, 3);
+    assert.equal((await grep("quince ledger keeps")).length, 1);
+    assert.equal((await grep("damson jars")).length, 1);
   } finally {
     await cleanup?.();
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

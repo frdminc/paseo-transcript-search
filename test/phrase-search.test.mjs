@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import { appendFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 
 const require = createRequire(import.meta.url);
@@ -52,8 +53,8 @@ test("host search answers exact phrases from the index, tool output included, an
     process.env.PASEO_AGENTS_HISTORY_DB = join(root, "index", "search.sqlite");
     process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
     process.env.CODEX_HOME = join(root, "codex");
-    const agentsDir = join(process.env.PASEO_HOME, "agents", "fixture");
-    const projectsDir = join(process.env.PASEO_HOME, "projects");
+    const agentsDir = join(process.env.PASEO_HOME, "daemon", "agents", "fixture");
+    const projectsDir = join(process.env.PASEO_HOME, "daemon", "projects");
     const claudeDir = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     const codexDir = join(process.env.CODEX_HOME, "sessions", "2026", "10", "01");
     for (const dir of [agentsDir, projectsDir, claudeDir, codexDir]) await mkdir(dir, { recursive: true });
@@ -92,7 +93,7 @@ test("host search answers exact phrases from the index, tool output included, an
     let open;
     server.contributeAgentTools({ before(_name, handler) { open = handler; return () => {}; } });
     const [search] = open({ request: { purpose: "interactive", provider: "claude", labels: {}, workspaceId: "ws-1", tools: [] } }).tools;
-    const call = (input) => search.execute(search.input.parse(input), { agent: { workspaceId: "ws-1" }, signal: new AbortController().signal });
+    const call = (input) => search.execute(search.input.parse(input), { agent: { workspaceId: "ws-1" }, paseo: fakeDaemon(), signal: new AbortController().signal });
 
     // The first call asks for the index and answers from direct reads while it builds.
     const first = await call({ query: ERROR, scope: "host" });

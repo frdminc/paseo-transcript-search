@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -28,15 +29,15 @@ test("literal and regex searches find active, archived, Codex, and Claude subage
   const settingsListeners = new Set();
   try {
     const ids = ["active", "archived", "codex", "missing"];
-    for (const id of ids) await json(join(process.env.PASEO_HOME, "agents", "bucket", `${id}.json`), {
+    for (const id of ids) await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", `${id}.json`), {
       id, provider: id === "codex" ? "codex" : "claude", cwd: "/fixture", workspaceId: "workspace-1",
       title: id, createdAt: "2026-10-01T00:00:00Z", lastStatus: "idle",
       ...(id === "archived" ? { archivedAt: "2026-10-02T00:00:00Z" } : {}),
       persistence: { sessionId: id, metadata: { credential: "MUST-NOT-RETURN" } },
     });
-    await json(join(process.env.PASEO_HOME, "agents", "bucket", "no-session.json"), { id: "no-session", provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", persistence: null });
-    await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-    await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "workspace-1", cwd: "/fixture" }]);
+    await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", "no-session.json"), { id: "no-session", provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", persistence: null });
+    await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+    await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "workspace-1", cwd: "/fixture" }]);
     const project = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     await line(join(project, "active.jsonl"), { type: "user", message: { role: "user", content: "literal a.b UNIQUE NEEDLE" } });
     await line(join(project, "archived.jsonl"), { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "unique needle in old session" }] } });
@@ -52,7 +53,7 @@ test("literal and regex searches find active, archived, Codex, and Claude subage
     assert.equal(settingsListeners.size, 2, "the settings feed and the helper filter each own one host listener");
     const invoke = async (name, input) => {
       const { contract, callback } = handlers.get(name);
-      return contract.output.parse(await callback(contract.input.parse(input), {}));
+      return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() }));
     };
     const census = await invoke("agents-history.list", {});
     assert.equal(census.agents.length, 5);
@@ -192,13 +193,13 @@ test("ranked search and history refreshes sync new transcript lines once the thr
   Date.now = () => realNow() + clockOffset;
   let cleanup;
   try {
-    await json(join(process.env.PASEO_HOME, "agents", "bucket", "active.json"), {
+    await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", "active.json"), {
       id: "active", provider: "claude", cwd: "/fixture", workspaceId: "workspace-1",
       title: "Active", createdAt: "2026-10-01T00:00:00Z", lastStatus: "idle",
       persistence: { sessionId: "active" },
     });
-    await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-    await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "workspace-1", cwd: "/fixture" }]);
+    await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+    await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "workspace-1", cwd: "/fixture" }]);
     await mkdir(join(transcriptPath, ".."), { recursive: true });
     await writeFile(transcriptPath, JSON.stringify({ type: "user", message: { role: "user", content: "initial alpaca turn" } }) + "\n");
 
@@ -210,7 +211,7 @@ test("ranked search and history refreshes sync new transcript lines once the thr
     }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
     const invoke = async (name, input) => {
       const { contract, callback } = handlers.get(name);
-      return contract.output.parse(await callback(contract.input.parse(input), {}));
+      return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() }));
     };
     const waitSettled = async () => {
       for (let attempt = 0; attempt < 200; attempt++) {

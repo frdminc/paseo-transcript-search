@@ -10,7 +10,7 @@ export const hostIdentity = defineRpc({
 
 /**
  * Wire contracts between the surface and the plugin's daemon-side entry. The list call returns
- * the complete census the daemon keeps on disk (archived workspaces and agents included); the
+ * the complete census the daemon lists (archived workspaces and agents included); the
  * search call ranks the agents' provider transcripts through the SQLite FTS5 index (or greps
  * the raw files in regex mode) and returns a few matching snippets per agent. Nothing here can carry an agent's persistence metadata.
  */

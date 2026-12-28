@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
@@ -16,7 +17,7 @@ test("grep diagnostics distinguish BSD and GNU regex errors from file failures",
     process.env.PASEO_HOME = join(root, "paseo");
     process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
     process.env.CODEX_HOME = join(root, "codex");
-    const agents = join(process.env.PASEO_HOME, "agents", "fixture");
+    const agents = join(process.env.PASEO_HOME, "daemon", "agents", "fixture");
     const project = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture");
     await mkdir(agents, { recursive: true });
     await mkdir(project, { recursive: true });
@@ -25,9 +26,10 @@ test("grep diagnostics distinguish BSD and GNU regex errors from file failures",
     const executable = join(root, "grep-fixture");
     await writeFile(executable, "#!/usr/bin/env node\nprocess.stderr.write(process.env.GREP_FIXTURE_DIAGNOSTIC + '\\n');process.exit(2);\n", { mode: 0o755 });
     process.env.AGENTS_HISTORY_GREP = executable;
-    const built = await build({ entryPoints: ["server/search.ts"], bundle: true, write: false, platform: "node", format: "cjs", external: ["@getpaseo/plugin", "zod"] });
+    const built = await build({ stdin: { contents: `export * from "./server/search.ts"; import * as all from "./server/search.ts"; export default all.default; export { connectDaemon } from "./server/daemon";`, resolveDir: process.cwd(), loader: "ts" }, bundle: true, write: false, platform: "node", format: "cjs", external: ["@getpaseo/plugin", "zod"] });
     const module = { exports: {} };
     new Function("require", "module", "exports", built.outputFiles[0].text)(require, module, module.exports);
+    module.exports.connectDaemon(fakeDaemon());
     const cases = [
       ["grep: brackets ([ ]) not balanced", "invalid-regex"],
       ["grep: parentheses not balanced", "invalid-regex"],
