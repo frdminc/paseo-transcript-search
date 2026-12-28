@@ -137,6 +137,32 @@ test("Codex transcript lookup uses the provider home, prefers it on duplicates, 
     resolver.clearTranscriptCaches();
     const fallback = await resolve("thread-process-fallback");
     assert.deepEqual(fallback.files.map((file) => file.path), [processOnly], "malformed Paseo config falls back to process CODEX_HOME");
+
+    const fs = require("node:fs/promises");
+    const readdir = fs.readdir;
+    let deniedCode = "EACCES";
+    const denied = join(providerHome, "sessions", "000-denied");
+    const readable = rollout(providerHome, "sessions", "thread-readable");
+    await mkdir(denied, { recursive: true });
+    await writeRollout(readable, "readable despite an unrelated denied folder");
+    await writeFile(join(paseoHome, "config.json"), JSON.stringify({ agents: { providers: { codex: { env: { CODEX_HOME: providerHome } } } } }));
+    fs.readdir = async (path, options) => {
+      if (path === denied) throw Object.assign(new Error("Synthetic denied directory"), { code: deniedCode });
+      const entries = await readdir(path, options);
+      return path === join(providerHome, "sessions") ? entries.sort((a, b) => a.name.localeCompare(b.name)) : entries;
+    };
+    try {
+      for (deniedCode of ["EACCES", "EPERM"]) {
+        resolver.clearTranscriptCaches();
+        assert.deepEqual((await resolve("thread-readable")).files.map(file => file.path), [readable], "one inaccessible child directory cannot discard other readable provider sessions");
+        assert.deepEqual((await resolve("thread-process-fallback")).files.map(file => file.path), [processOnly]);
+      }
+    } finally { fs.readdir = readdir; }
+    for (const home of [null, "", "relative/codex", 42, {}]) {
+      await writeFile(join(paseoHome, "config.json"), JSON.stringify({ agents: { providers: { codex: { env: { CODEX_HOME: home } } } } }));
+      resolver.clearTranscriptCaches();
+      assert.deepEqual((await resolve("thread-process-fallback")).files.map(file => file.path), [processOnly], "invalid or relative homes preserve the process-home fallback");
+    }
   } finally {
     resolver?.clearTranscriptCaches();
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }

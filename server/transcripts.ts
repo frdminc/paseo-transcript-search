@@ -223,7 +223,15 @@ async function walkRollouts(root: string, byId: Map<string, string[]>): Promise<
   const queue = [root];
   while (queue.length > 0) {
     const directory = queue.shift() as string;
-    for (const entry of await listDirectory(directory)) {
+    let entries: Dirent[];
+    try {
+      entries = await listDirectory(directory);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") continue;
+      throw error;
+    }
+    for (const entry of entries) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         queue.push(path);
@@ -255,12 +263,7 @@ async function buildRolloutIndex(): Promise<FileIndex> {
   for (const home of new Set(provider ? [provider, fallback] : [fallback])) {
     const local = new Map<string, string[]>();
     for (const area of ["sessions", "archived_sessions"]) {
-      try {
-        await walkRollouts(join(home, area), local);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "EACCES" && code !== "EPERM") throw error;
-      }
+      await walkRollouts(join(home, area), local);
     }
     // A migration may leave a copy of a thread in both homes. Keep the provider's copy.
     for (const [id, paths] of local) if (!byId.has(id)) byId.set(id, paths);
