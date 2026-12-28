@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { appendFile, mkdtemp, mkdir, open, writeFile, rm } from "node:fs/promises";
@@ -178,9 +179,9 @@ test("replies are what the agent said or called, never what it thought", async (
 test("search, previews and the index read Antigravity sessions", () => isolated(async ({ root, home, log }) => {
   process.env.PASEO_AGENTS_HISTORY_DB = join(root, "index", "search.sqlite");
   const json = async (file, value) => { await mkdir(join(file, ".."), { recursive: true }); await writeFile(file, JSON.stringify(value)); };
-  await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-  await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
-  await json(join(process.env.PASEO_HOME, "agents", "bucket", "agy-1.json"), { ...record({ sessionId: wrapped({ sessionId: MAIN }) }), id: "agy-1", workspaceId: "w1" });
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
+  await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", "agy-1.json"), { ...record({ sessionId: wrapped({ sessionId: MAIN }) }), id: "agy-1", workspaceId: "w1" });
   await log(home, MAIN, [
     input(request(envelope("user-message", "&lt;b&gt;okapi&lt;/b&gt; labels are missing"))),
     planner({ thinking: "giraffe reasoning" }),
@@ -194,7 +195,7 @@ test("search, previews and the index read Antigravity sessions", () => isolated(
     read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
     subscribe() { return () => {}; },
   }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), {})); };
+  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), { paseo: fakeDaemon() })); };
   try {
     const census = await invoke("agents-history.list", {});
     assert.equal(census.agents[0].transcript.searchable, true);
@@ -250,9 +251,9 @@ test("a subagent match names its own file through both searches, and reading it 
   process.env.PASEO_AGENTS_HISTORY_DB = join(root, "index", "search.sqlite");
   process.env.PASEO_SERVER_ID = "srv_fixture";
   const json = async (file, value) => { await mkdir(join(file, ".."), { recursive: true }); await writeFile(file, JSON.stringify(value)); };
-  await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-  await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
-  await json(join(process.env.PASEO_HOME, "agents", "bucket", "agy-sub.json"), { ...record({ sessionId: MAIN }), id: "agy-sub", workspaceId: "w1" });
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
+  await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", "agy-sub.json"), { ...record({ sessionId: MAIN }), id: "agy-sub", workspaceId: "w1" });
   const [compact, full] = [uuid(2), uuid(3)];
   await log(home, compact, [planner({ content: "starting the first check" }), planner({ content: "the pangolin check passed" })]);
   await log(home, full, [planner({ content: "the axolotl check failed" })], "transcript_full.jsonl");
@@ -274,9 +275,9 @@ test("a subagent match names its own file through both searches, and reading it 
     read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
     subscribe() { return () => {}; },
   }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), {})); };
+  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), { paseo: fakeDaemon() })); };
   const tool = open({ request: { purpose: "interactive", provider: "claude", labels: {}, workspaceId: "w1", tools: [] } }).tools.find((candidate) => candidate.name === "transcript_read_conversation");
-  const readTool = (args) => tool.execute(tool.input.parse(args), { agent: { workspaceId: "w1" }, signal: new AbortController().signal });
+  const readTool = (args) => tool.execute(tool.input.parse(args), { agent: { workspaceId: "w1" }, paseo: fakeDaemon(), signal: new AbortController().signal });
   const excerpt = (args) => invoke("transcript-search.excerpt", { agentId: "agy-sub", radius: 0, ...args });
   const search = async (query, mode) => {
     const result = await invoke("agents-history.search", { query, mode, agentIds: ["agy-sub"] });
@@ -423,22 +424,34 @@ test("two Antigravity halves retain distinct search, preview and attachment file
   const current = uuid(6), previous = uuid(7);
   await log(home, current, [planner({ content: "current quokka passage" })]);
   await log(home, previous, [planner({ content: "earlier wombat passage" })]);
-  const directory = join(process.env.PASEO_HOME, "agents", "bucket");
+  const directory = join(process.env.PASEO_HOME, "daemon", "agents", "bucket");
   await mkdir(directory, { recursive: true });
-  await writeFile(join(directory, "switched.json"), JSON.stringify({ ...record({ sessionId: current }), id: "switched", previousSessions: [{ provider: "antigravity", sessionId: previous }] }));
-  const handlers = new Map();
-  const server = await load("index.server.ts");
-  const cleanup = server.default({ before() { return () => {}; }, registerSettings() { return {
-    read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }), subscribe() { return () => {}; },
-  }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-  const invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), {})); };
+  let cleanup, invoke;
+  const start = async () => {
+    await cleanup?.();
+    const handlers = new Map();
+    const server = await load("index.server.ts");
+    cleanup = server.default({ before() { return () => {}; }, registerSettings() { return {
+      read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }), subscribe() { return () => {}; },
+    }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
+    invoke = async (name, args) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(args), { paseo: fakeDaemon() })); };
+  };
+  process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
+  const claude = join(process.env.CLAUDE_CONFIG_DIR, "projects", "-fixture", "between.jsonl");
+  await mkdir(join(claude, ".."), { recursive: true });
+  await writeFile(claude, `${JSON.stringify({ type: "user", message: { role: "user", content: "meanwhile elsewhere" } })}\n`);
   try {
-    await invoke("agents-history.search", { query: "passage", mode: "ranked", agentIds: ["switched"] });
-    for (let attempt = 0; ; attempt++) {
-      const status = await invoke("agents-history.index-status", {});
-      if (status.lastRunAt && status.state === "idle" && !status.stale) break;
-      if (attempt > 200) throw new Error("index did not settle");
-      await delay(50);
+    // The chat left Antigravity and came back; Paseo names only the session it is on, the index knows the rest.
+    for (const session of [{ sessionId: previous }, { provider: "claude", sessionId: "between" }, { sessionId: current }]) {
+      await writeFile(join(directory, "switched.json"), JSON.stringify({ ...record({ sessionId: session.sessionId }), ...(session.provider ? { provider: session.provider } : {}), id: "switched" }));
+      await start();
+      await invoke("agents-history.search", { query: "passage", mode: "ranked", agentIds: ["switched"] });
+      for (let attempt = 0; ; attempt++) {
+        const status = await invoke("agents-history.index-status", {});
+        if (status.lastRunAt && status.state === "idle" && !status.stale) break;
+        if (attempt > 200) throw new Error("index did not settle");
+        await delay(50);
+      }
     }
     for (const mode of ["regex", "ranked"]) {
       const result = await invoke("agents-history.search", { query: "passage", mode, agentIds: ["switched"] });
@@ -453,7 +466,7 @@ test("two Antigravity halves retain distinct search, preview and attachment file
     }
     const ambiguous = await invoke("transcript-search.excerpt", { agentId: "switched", fileName: "transcript.jsonl" });
     assert.equal(ambiguous.messages.length, 0, "an ambiguous bare name must not select the wrong half");
-  } finally { await cleanup(); }
+  } finally { await cleanup?.(); }
 }));
 
 test("subagent discovery reads past a large skipped record without a silent byte cutoff", () => isolated(async ({ home, log }) => {

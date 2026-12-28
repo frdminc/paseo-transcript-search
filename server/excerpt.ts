@@ -1,7 +1,7 @@
 import { createReadStream } from "node:fs";
 import { basename } from "node:path";
 import type { Excerpt, ExcerptMessage } from "../shared/contracts";
-import { loadAgentRecords } from "./census";
+import { findAgentRecord } from "./census";
 import { PARSE_CAP, buildLocator, classifyLine, collapseWhitespace } from "./snippets";
 import { type TranscriptFile, resolveTranscripts, transcriptFileName } from "./transcripts";
 
@@ -219,7 +219,7 @@ function namedTranscript(files: readonly TranscriptFile[], fileName: string): Tr
 
 /** Resolves the agent's own transcript files; a file name outside them is refused. */
 export async function excerptForAgent(agentId: string, fileName: string | undefined, options: ReadOptions): Promise<Excerpt> {
-  const record = (await loadAgentRecords()).find((candidate) => candidate.id === agentId);
+  const record = await findAgentRecord(agentId);
   const empty: Excerpt = { messages: [], target: null, file: "main", more: false, opening: null };
   if (!record) return { ...empty, error: "This session is no longer on this host." };
   const { files, reason } = await resolveTranscripts(record);

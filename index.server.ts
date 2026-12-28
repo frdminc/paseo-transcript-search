@@ -3,6 +3,7 @@ import { contributeAgentTools } from "./server/native-tools";
 import { displayFeed, displayPreferences } from "./shared/display";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { buildCensus, clearCensusCaches, setHideHelperAgents } from "./server/census";
+import { type PaseoApi, connectDaemon, connectDaemonFromCall, disconnectDaemon } from "./server/daemon";
 import { getIndexStatus, markIndexStale, stopIndexer, syncIfDue } from "./server/indexer";
 import { abortAllSearches, runSearch } from "./server/search";
 import { clearTranscriptCaches } from "./server/transcripts";
@@ -13,6 +14,12 @@ import { serverId } from "./server/sessions";
 import { restoreArchivedAgent } from "./server/restore-agent";
 
 export default function contribute(server: PluginServerContext) {
+  // Paseo 0.23 and newer; the SDK types this plugin builds with are older.
+  connectDaemon((server as PluginServerContext & { paseo?: PaseoApi }).paseo);
+  const handle: PluginServerContext["handle"] = (contract, handler) => server.handle(contract, (input, context) => {
+    connectDaemonFromCall(context.paseo);
+    return handler(input, context);
+  });
   const removeTools = contributeAgentTools(server);
   const settings = server.registerSettings(displayPreferences);
   const stopDisplayFeed = registerSettingsFeed(server, displayFeed, settings);
@@ -30,22 +37,22 @@ export default function contribute(server: PluginServerContext) {
     applySettings(state);
   });
   void settings.read().then((state) => { if (!pushed) applySettings(state); }, () => undefined);
-  server.handle(hostIdentity, async () => ({ serverId: await serverId(), protocol: 1 as const }));
-  server.handle(restoreAgent, async ({ agentId }, { paseo }) => {
+  handle(hostIdentity, async () => ({ serverId: await serverId(), protocol: 1 as const }));
+  handle(restoreAgent, async ({ agentId }, { paseo }) => {
     await restoreArchivedAgent(agentId, paseo);
     return { agentId };
   });
-  server.handle(listHistory, async () => {
-    const census = await buildCensus();
+  handle(listHistory, async () => {
+    const census = await buildCensus({ fresh: true });
     // Literal search needs no index; only refresh one that ranked search already opened.
     syncIfDue("list", { open: false });
     return census;
   });
-  server.handle(searchHistory, (input) => runSearch(input));
-  server.handle(indexStatus, () => getIndexStatus());
-  server.handle(readExcerpt, ({ agentId, fileName, ...options }) => excerptForAgent(agentId, fileName, options));
-  server.handle(attachSearch, ({ query }) => searchAttachments(query));
-  server.handle(attachItem, (input) => attachItemFor(input));
+  handle(searchHistory, (input) => runSearch(input));
+  handle(indexStatus, () => getIndexStatus());
+  handle(readExcerpt, ({ agentId, fileName, ...options }) => excerptForAgent(agentId, fileName, options));
+  handle(attachSearch, ({ query }) => searchAttachments(query));
+  handle(attachItem, (input) => attachItemFor(input));
   return async () => {
     disposed = true;
     stopDisplayFeed();
@@ -55,5 +62,6 @@ export default function contribute(server: PluginServerContext) {
     await stopIndexer();
     clearCensusCaches();
     clearTranscriptCaches();
+    disconnectDaemon();
   };
 }

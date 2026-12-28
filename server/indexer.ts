@@ -15,7 +15,7 @@ import {
 import { segmentCjk } from "./fts-query";
 import { type IndexHandle, type IndexUnavailableReason, META_COLUMNS, closeIndex, openIndex } from "./index-db";
 import { PARSE_CAP, classifyLine, isInjectedUserText } from "./snippets";
-import { type TranscriptFile, resolveTranscripts } from "./transcripts";
+import { type TranscriptFile, resolveTranscripts, setIndexedFiles } from "./transcripts";
 
 /**
  * Keeps the search index in step with the transcripts. It runs only when asked: when the history
@@ -190,6 +190,7 @@ export function getIndexHandle(): IndexHandle | null {
     handle = result.handle;
     statements = prepare(handle.db);
     try {
+      rememberIndexedFiles(statements);
       refreshCounters();
     } catch (error) {
       console.warn(`${LOG_PREFIX} could not read the search index totals: ${describe(error)}`);
@@ -347,6 +348,9 @@ async function runOnce(reason: string): Promise<void> {
 
   const census = await loadCensusRecords({ includeHelpers: true });
   if (stopping) return;
+  if (census.agents.length === 0 && (sql.selectFiles.get() || sql.selectAgents.get())) {
+    throw new Error("Paseo listed no sessions, so the search index was left as it is.");
+  }
   const lookup = buildWorkspaceLookup(census.workspaces);
   const projects = new Map(census.projects.map((project) => [project.projectId, project]));
   const agentIds = new Set<string>();
@@ -428,15 +432,25 @@ async function runOnce(reason: string): Promise<void> {
   if (stopping) return;
 
   state = "housekeeping";
+  // A session missing from the list is not proof that it was deleted: Paseo leaves some out (a chat
+  // without a project) and hides the files of one whose provider is off. Searches only query listed
+  // sessions, so its text can stay until the transcript itself is gone.
+  const resolvedProviders = new Map(resolutions.filter(({ agent, files }) => files.some((file) => file.provider === agent.provider)).map(({ agent }) => [agent.id, agent.provider]));
+  const unplanned = (sql.selectFiles.all() as unknown as FileRow[]).filter((row) => !planned.has(row.path));
+  const removable = await mapWithConcurrency(unplanned, RESOLVE_CONCURRENCY, async (row) =>
+    // The chat went on in another session of the same provider.
+    resolvedProviders.get(row.agent_id) === row.provider || await isGone(row.path));
+  if (stopping) return;
   db.exec("BEGIN");
   try {
-    for (const row of sql.selectFiles.all() as unknown as FileRow[]) {
-      if (planned.has(row.path)) continue;
+    for (const [index, row] of unplanned.entries()) {
+      if (!removable[index]) continue;
       deleteRowsOfFile(sql, row.id);
       sql.deleteFile.run(row.id);
     }
+    const withFiles = new Set((sql.selectFiles.all() as unknown as FileRow[]).map((row) => row.agent_id));
     for (const entry of sql.selectAgents.all() as unknown as { id: string }[]) {
-      if (agentIds.has(entry.id)) continue;
+      if (agentIds.has(entry.id) || withFiles.has(entry.id)) continue;
       sql.deleteMeta.run(entry.id);
       sql.deleteAgent.run(entry.id);
     }
@@ -445,12 +459,32 @@ async function runOnce(reason: string): Promise<void> {
     db.exec("ROLLBACK");
     throw error;
   }
+  rememberIndexedFiles(sql);
   refreshCounters();
   if (jobs.length > 0) {
     console.log(
       `${LOG_PREFIX} index sync (${reason}): ${touched} of ${jobs.length} files updated, ${counters.chunks} messages indexed, ${Date.now() - startedAt} ms`,
     );
   }
+}
+
+async function isGone(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** The daemon names only the session a chat is on now; the index still knows the files before it. */
+function rememberIndexedFiles(sql: Statements): void {
+  setIndexedFiles((sql.selectFiles.all() as unknown as FileRow[]).map((row) => ({
+    agentId: row.agent_id,
+    path: row.path,
+    kind: row.kind === "subagent" ? "subagent" : "main",
+    provider: row.provider,
+  })));
 }
 
 function deleteRowsOfFile(sql: Statements, fileId: number): void {
@@ -474,7 +508,7 @@ function metadataDocument(
     branch: workspace?.branch ?? "",
     labels: (workspace?.labels ?? []).join(" "),
     path: [...paths].join(" "),
-    model: agent.config?.model ?? agent.runtimeInfo?.model ?? "",
+    model: agent.model ?? "",
     provider: agent.provider,
   };
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
@@ -48,8 +49,8 @@ async function fixture() {
   process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
   process.env.CODEX_HOME = join(root, "codex");
   await mkdir(join(root, "data", "opencode"), { recursive: true });
-  await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-  await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
   const databases = [];
   const f = {
     root,
@@ -60,7 +61,7 @@ async function fixture() {
       return db;
     },
     async agent(id, sessionId) {
-      await json(join(process.env.PASEO_HOME, "agents", "bucket", `${id}.json`), {
+      await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", `${id}.json`), {
         id, provider: "opencode", cwd: "/fixture", workspaceId: "w1", title: `${id} session`,
         createdAt: "2026-10-01T00:00:00Z", lastActivityAt: "2026-10-04T00:00:00Z", lastStatus: "idle",
         persistence: { sessionId, nativeHandle: sessionId },
@@ -299,15 +300,19 @@ test("availability checks provider-switch history without reading or exporting m
       if (/FROM session_(message|part)/.test(sql)) scans++;
       return prepare.call(this, sql);
     };
-    const record = { id: "switched", provider: "opencode", cwd: "/fixture", persistence: { sessionId: "ses_current" },
-      previousSessions: [{ provider: "opencode", sessionId: "ses_previous" }] };
+    const record = { id: "switched", provider: "opencode", cwd: "/fixture", persistence: { sessionId: "ses_current" } };
+    // The half before the switch, as the search index remembers it.
+    const earlier = join(f.cacheDir, "..", "earlier.jsonl");
+    await json(earlier, { type: "user" });
+    transcripts.setIndexedFiles([{ agentId: "switched", path: earlier, kind: "main", provider: "claude" }]);
     assert.deepEqual(await transcripts.transcriptAvailability(record), { searchable: true, fileCount: 2 });
     assert.equal(scans, 0, "availability never scans transcript content");
     await assert.rejects(stat(f.cacheDir));
     const { files } = await transcripts.resolveTranscripts(record);
     assert.equal(files.length, 2);
-    assert.ok(scans > 0, "a content consumer resolves and exports both sessions");
-    assert.deepEqual(await said(files[1].path), ["user: previous prompt"]);
+    assert.ok(scans > 0, "a content consumer exports the current session");
+    assert.deepEqual(await said(files[0].path), ["user: current prompt"]);
+    assert.deepEqual([files[1].path, files[1].provider], [earlier, "claude"]);
   } finally { DatabaseSync.prototype.prepare = prepare; clear?.(); await f.close(); }
 });
 
@@ -427,7 +432,7 @@ test("search, previews and the index read OpenCode sessions, and a late in-place
         read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
         subscribe() { return () => {}; },
       }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-      return async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), {})); };
+      return async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() })); };
     };
     const synced = async (invoke) => {
       for (let attempt = 0; attempt < 200; attempt++) {

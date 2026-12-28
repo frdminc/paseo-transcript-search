@@ -10,7 +10,7 @@ import { PARSE_CAP } from "./snippets";
 
 /**
  * Finds the conversation files a provider keeps on disk for an agent: the session the chat is on
- * now and, from Paseo 0.19, the sessions it left when it switched provider (`previousSessions`).
+ * now and, once the search index has read them, the files from before it switched provider.
  * Each file is tagged with the provider that wrote it, because a switched chat mixes formats.
  *
  * - Claude Code: `<config>/projects/<encoded cwd>/<sessionId>.jsonl`, plus the subagent files
@@ -80,6 +80,7 @@ let rolloutIndex: Promise<FileIndex> | null = null;
 
 export function clearTranscriptCaches(): void {
   resolutions.clear();
+  indexedFiles.clear();
   claudeIndex = null;
   rolloutIndex = null;
   antigravityScans.clear();
@@ -522,32 +523,53 @@ function resolutionKey(record: AgentRecord): string {
   ].join(" ");
 }
 
-async function resolveSession(record: AgentRecord, cacheId: string): Promise<SessionResolution> {
+async function resolveSession(record: AgentRecord): Promise<SessionResolution> {
   // The export behind an OpenCode path goes stale with the database, not with the path, so each
   // resolution checks SQLite for commits before reusing a cached fingerprint.
   if (record.provider === "opencode") return resolveOpencode(record);
   const key = resolutionKey(record);
-  const cached = resolutions.get(cacheId);
+  const cached = resolutions.get(record.id);
   if (cached && cached.key === key && Date.now() - cached.resolvedAt < RESOLUTION_TTL_MS) {
     return cached.value;
   }
   const value = await resolveUncached(record);
-  resolutions.set(cacheId, { key, resolvedAt: Date.now(), value });
+  resolutions.set(record.id, { key, resolvedAt: Date.now(), value });
   return value;
 }
 
+export interface IndexedFile {
+  agentId: string;
+  path: string;
+  kind: TranscriptFile["kind"];
+  provider: string;
+}
+
+/** What the search index has read, by session. */
+let indexedFiles = new Map<string, IndexedFile[]>();
+
+export function setIndexedFiles(files: readonly IndexedFile[]): void {
+  indexedFiles = new Map();
+  for (const file of files) {
+    const list = indexedFiles.get(file.agentId);
+    if (list) list.push(file);
+    else indexedFiles.set(file.agentId, [file]);
+  }
+}
+
 /**
- * Paseo 0.19 keeps one chat across a provider switch: the record names the session it is on now,
- * and `previousSessions` the ones it left, each with its own provider. Every one of them is this
- * chat's transcript. The current session's files come first, so its main file stays the default.
+ * Paseo keeps one chat across a provider switch, but tells plugins only the session it is on now. The
+ * files the index read under another provider are the chat's earlier part, while they are on disk.
  */
-function sessionsOf(record: AgentRecord): AgentRecord[] {
-  const previous = (record.previousSessions ?? []).map((persistence) => ({
-    ...record,
-    provider: persistence.provider ?? record.provider,
-    persistence,
-  }));
-  return [record, ...previous.reverse()];
+async function filesBeforeSwitch(record: AgentRecord): Promise<TranscriptFile[]> {
+  const files: TranscriptFile[] = [];
+  const indexed = indexedFiles.get(record.id) ?? [];
+  // Under one provider only, another file is a session the chat left behind (a rewind), not a part of it.
+  if (indexed.every((file) => file.provider === record.provider)) return files;
+  for (const { path, kind, provider } of indexed) {
+    if (!(await isFile(path))) continue;
+    files.push({ path, kind, provider, ...(provider === "opencode" ? { rewritten: true } : {}) });
+  }
+  return files;
 }
 
 export async function transcriptAvailability(record: AgentRecord) {
@@ -560,20 +582,13 @@ export function resolveTranscripts(record: AgentRecord): Promise<TranscriptResol
 }
 
 async function collectTranscripts(record: AgentRecord, listOnly: boolean): Promise<TranscriptResolution> {
-  const files: TranscriptFile[] = [];
-  const seen = new Set<string>();
-  let reason: TranscriptReason | undefined;
-  const sessions = sessionsOf(record);
-  for (const [index, session] of sessions.entries()) {
-    const resolved = listOnly && session.provider === "opencode"
-      ? await resolveOpencode(session, true)
-      : await resolveSession(session, index === 0 ? record.id : `${record.id}#${resolutionKey(session)}`);
-    if (index === 0) reason = resolved.reason;
-    for (const file of resolved.files) {
-      if (seen.has(file.path)) continue;
-      seen.add(file.path);
-      files.push({ ...file, provider: session.provider });
-    }
+  const { files: current, reason } = listOnly && record.provider === "opencode"
+    ? await resolveOpencode(record, true)
+    : await resolveSession(record);
+  // The current session's files come first, so its main file stays the default.
+  const files: TranscriptFile[] = current.map((file) => ({ ...file, provider: record.provider }));
+  for (const file of await filesBeforeSwitch(record)) {
+    if (!files.some((known) => known.path === file.path)) files.push(file);
   }
   return files.length > 0 ? { files } : { files, ...(reason ? { reason } : {}) };
 }
