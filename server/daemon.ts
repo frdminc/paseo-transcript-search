@@ -80,6 +80,7 @@ interface HostModules {
   readDaemonInstance(home: string): Promise<{ ownerEndpoint?: string } | null>;
   createHostClient(endpoint: string, options: Record<string, unknown>): HostClient;
   createPaseoApi(client: HostClient): PaseoApi;
+  CLIENT_CAPS?: { projectlessWorkspaces?: string };
 }
 
 /** Paseo's own client. A plugin's process runs a file of Paseo's server package, so it always matches the daemon. */
@@ -91,7 +92,7 @@ function hostModules(): HostModules | null {
   } catch {
     return null;
   }
-  return { ...load("@getpaseo/server/daemon-files"), ...load("@getpaseo/client/node"), ...load("@getpaseo/client") } as HostModules;
+  return { ...load("@getpaseo/server/daemon-files"), ...load("@getpaseo/client/node"), ...load("@getpaseo/client"), ...load("@getpaseo/protocol/client-capabilities") } as HostModules;
 }
 
 interface Connection {
@@ -108,12 +109,10 @@ async function openConnection(): Promise<Connection | { failed: string } | null>
   let client: HostClient | null = null;
   try {
     const host = hostModules();
-    if (!host) return null;
-    const instance = await host.readDaemonInstance(paseoHome());
-    if (!instance) throw new Error("Paseo's running daemon was not found.");
-    // A daemon without an owner endpoint is older than chats without a project.
-    const endpoint = instance.ownerEndpoint;
-    if (!endpoint) return null;
+    if (!host?.CLIENT_CAPS?.projectlessWorkspaces) return null;
+    // Missing while the daemon starts, or when its record is stale.
+    const endpoint = (await host.readDaemonInstance(paseoHome()))?.ownerEndpoint;
+    if (!endpoint) throw new Error("Paseo's local address was not found.");
     client = host.createHostClient(endpoint, {
       clientId: "paseo-transcript-search",
       clientType: "cli",

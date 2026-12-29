@@ -103,7 +103,7 @@ async function once(version, daemon, check = () => {}) {
  * Runs the plugin the way Paseo does: from a file inside its server package, next to the client that
  * package uses. `connect` stands in for that client's connection and gets the endpoint and the options.
  */
-async function insidePaseo(root, connect, run) {
+async function insidePaseo(root, connect, run, { ownerEndpoint = "/run/owner.sock", caps = { projectlessWorkspaces: "projectless_workspaces" } } = {}) {
   const at = join(root, "node_modules", "@getpaseo");
   const module = async (name, exports, source) => {
     await mkdir(join(at, name), { recursive: true });
@@ -112,13 +112,15 @@ async function insidePaseo(root, connect, run) {
   };
   await module("server", { "./daemon-files": "./index.js" }, "exports.readDaemonInstance = (home) => globalThis.fakePaseo.instance(home);");
   await module("client", { ".": "./index.js", "./node": "./index.js" }, "exports.createHostClient = (...args) => globalThis.fakePaseo.client(...args); exports.createPaseoApi = (client) => client.api;");
+  await module("protocol", { "./client-capabilities": "./index.js" }, "exports.CLIENT_CAPS = globalThis.fakePaseo.caps;");
   const entry = join(at, "server", "plugin-process.js");
   await writeFile(entry, "");
   const state = { opened: 0, closed: 0 };
   const argv = process.argv[1];
   process.argv[1] = entry;
   globalThis.fakePaseo = {
-    instance: async (home) => { assert.equal(home, process.env.PASEO_HOME); return { listen: "127.0.0.1:1", ownerEndpoint: "/run/owner.sock" }; },
+    caps,
+    instance: async (home) => { assert.equal(home, process.env.PASEO_HOME); return { listen: "127.0.0.1:1", ...(ownerEndpoint ? { ownerEndpoint } : {}) }; },
     client(endpoint, options) {
       assert.equal(endpoint, "/run/owner.sock");
       return { api: connect(options), async connect() { state.opened++; if (state.refuse) throw new Error("connection refused"); }, async close() { state.closed++; } };
@@ -249,6 +251,22 @@ for (const version of ["0.22.4", "0.23.0"]) {
       assert.deepEqual(rows(), both);
       assert.equal(state.closed, state.opened);
     });
+  }));
+}
+
+for (const [paseo, caps, whole] of [["a Paseo that has chats without a project", undefined, false], ["an older Paseo", {}, true]]) {
+  test(`without the daemon's address the list of ${paseo} is ${whole ? "whole" : "incomplete"}`, () => isolated(async ({ root, agent }) => {
+    await agent("a1");
+    await insidePaseo(root, () => { throw new Error("nothing to connect to"); }, async () => {
+      await once("0.23.0", fakeDaemon(), async (plugin) => {
+        const history = await plugin.invoke("agents-history.list");
+        assert.deepEqual(history.agents.map(({ id }) => id), ["a1"]);
+        assert.equal(history.incomplete === undefined, whole);
+        const missing = plugin.invoke("transcript-search.excerpt", { agentId: "a2" });
+        if (whole) assert.match((await missing).error, /no longer on this host/);
+        else await assert.rejects(missing, /couldn't look up this session/i);
+      });
+    }, { ownerEndpoint: null, ...(caps ? { caps } : {}) });
   }));
 }
 
