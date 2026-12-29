@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 async function tools(stubs = {}, read) {
   // No index here: these cases pin the grep path, and a real index must never open under a test.
-  stubs = { "./indexer": { getIndexHandle: () => null, getIndexStatus: () => ({}), requestSync() {} }, ...stubs };
+  stubs = { "./indexer": { getIndexHandle: () => null, getIndexStatus: () => ({}), syncIfDue() {} }, ...stubs };
   const bundle = await build({ entryPoints: ["server/native-tools.ts"], bundle: true, write: false, platform: "node", format: "cjs", packages: "external", plugins: [{ name: "fixture-services", setup(build) { build.onResolve({ filter: /^\./ }, args => Object.hasOwn(stubs, args.path) ? { path: "fixture:" + args.path, external: true } : undefined); } }] });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(id => id.startsWith("fixture:") ? stubs[id.slice(8)] : require(id), module, module.exports);

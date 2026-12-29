@@ -195,7 +195,7 @@ test("a version2 cache is rebuilt from unchanged transcripts with CJK tokenizati
     const indexer = await load("server/indexer.ts"); indexer.connectDaemon(fakeDaemon()); stop = indexer.stopIndexer;
     const { rankedSearch } = await load("server/ranked-search.ts");
     const handle = indexer.getIndexHandle(); assert.ok(handle);
-    assert.equal(handle.db.prepare("PRAGMA user_version").get().user_version, 4);
+    assert.equal(handle.db.prepare("PRAGMA user_version").get().user_version, 5);
     assert.equal(handle.db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE name='old_chunks'").get().count, 0);
     indexer.requestSync("test migration");
     for (let attempt = 0; ; attempt++) {

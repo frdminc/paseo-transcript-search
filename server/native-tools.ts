@@ -1,7 +1,7 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { buildCensus, loadAgentRecords } from "./census";
-import { getIndexHandle, getIndexStatus, requestSync } from "./indexer";
+import { getIndexHandle, getIndexStatus, syncIfDue } from "./indexer";
 import { byActivity, isPhraseQuery, phraseSearch } from "./phrase-search";
 import { runSearch } from "./search";
 import { type AgentMatch, EXCERPT_MAX_RADIUS, MAX_SEARCH_AGENTS } from "../shared/contracts";
@@ -81,7 +81,7 @@ interface Found {
 async function searchSessions(query: string, agentIds: string[], limit: number, signal: AbortSignal): Promise<Found | { error: string }> {
   const handle = isPhraseQuery(query) ? getIndexHandle() : null;
   if (handle) {
-    requestSync("agent-tool");
+    syncIfDue("agent-tool");
     const wanted = new Set(agentIds);
     const agents = byActivity((await loadAgentRecords()).filter(record => wanted.has(record.id)));
     const result = await phraseSearch({ query, agents, limit, perAgentLimit: 3, budgetMs: SEARCH_BUDGET_MS, signal }, handle);
