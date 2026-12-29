@@ -5,9 +5,10 @@ import type { IndexStatus } from "../shared/contracts";
 import { paseoHome } from "./paseo-home";
 
 /**
- * The search index is one SQLite file with two FTS5 tables: what was said, one row per message,
+ * The search index is one SQLite file with three FTS5 tables: what was said, one row per message,
  * and one row of metadata per agent (title, workspace, project, branch, labels, path, model,
- * provider) that ranked search weights above the body. SQLite comes from Node's built-in
+ * provider) that ranked search weights above the body; and `lines`, a contentless table over every
+ * classified transcript line (tool output included) that the agent tool's exact-phrase search uses. SQLite comes from Node's built-in
  * `node:sqlite`, so nothing has to be installed; a Node without it (or without FTS5) leaves
  * the plugin on the grep path.
  */
@@ -17,7 +18,7 @@ import { paseoHome } from "./paseo-home";
  * database at another version is deleted and rebuilt from the transcripts, which is the only way
  * a file already consumed to EOF under the old rules gets read again.
  */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 4;
 const LOG_PREFIX = "[agents-history]";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -68,6 +69,20 @@ const SCHEMA = [
   )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS agent_meta USING fts5(
     agent_id UNINDEXED, ${META_COLUMNS.join(", ")},
+    tokenize = 'porter unicode61'
+  )`,
+  // Every classified line (tool calls and their output too), for exact phrase lookups. The text is
+  // not stored: a hit is read back from the transcript at its byte offset and checked literally.
+  `CREATE TABLE IF NOT EXISTS line_rows (
+    id INTEGER PRIMARY KEY,
+    file_id INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    byte_length INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS line_rows_file ON line_rows(file_id)`,
+  `CREATE VIRTUAL TABLE IF NOT EXISTS lines USING fts5(
+    text, content = '', contentless_delete = 1,
     tokenize = 'porter unicode61'
   )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(

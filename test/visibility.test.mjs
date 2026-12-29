@@ -42,3 +42,38 @@ test("index queries stop while hidden or disabled, and resume on visibility chan
     cleanup();assert.equal(listeners.size,0);
   } finally {globalThis.document=originalDoc;}
 });
+
+test("an idle ranked search keeps refreshing for new turns and pauses all polling while hidden", async () => {
+  const originalDoc = globalThis.document, listeners = new Set();
+  globalThis.document = { visibilityState: "visible", addEventListener(_name, fn) { listeners.add(fn); }, removeEventListener(_name, fn) { listeners.delete(fn); } };
+  let queries, cleanup;
+  try {
+    const { useHistorySearch } = await load("client/use-search.ts", {
+      react: { useCallback: fn => fn, useEffect() {}, useRef: value => ({ current: value }), useState: value => [value, () => {}],
+        useSyncExternalStore(subscribe, snapshot) { cleanup ??= subscribe(() => {}); return snapshot(); } },
+      "@tanstack/react-query": { useQueries(options) { queries = options.queries; return queries.map(() => ({})); } },
+    });
+    const hosts = [{ serverId: "dev-box", generation: 1, label: "Dev" }];
+    const options = { query: "needle", mode: "ranked", regex: false, caseSensitive: false, agentIds: [JSON.stringify(["dev-box", "agent"])] };
+    const interval = data => queries[0].refetchInterval({ state: { data } });
+    useHistorySearch(hosts, options);
+    assert.equal(queries[0].enabled, true);
+    assert.equal(queries[0].staleTime, 30_000, "cached answers refetch when returning after the refresh window");
+    assert.equal(interval({ index: { available: true, state: "idle", stale: false } }), 30_000, "an unchanged query must eventually discover later turns, even after its last answer was idle");
+    assert.equal(interval({ index: { available: true, state: "indexing", stale: false } }), 3_000);
+    assert.equal(interval({ fallback: "index-empty" }), 3_000);
+    assert.equal(interval({ index: { available: false, state: "unavailable" } }), false);
+    useHistorySearch(hosts, { ...options, mode: "regex" });
+    assert.equal(interval({ mode: "regex" }), false, "literal searches do not start index polling");
+    globalThis.document.visibilityState = "hidden";
+    useHistorySearch(hosts, options);
+    assert.equal(queries[0].enabled, false);
+    assert.equal(interval({ fallback: "index-empty" }), false);
+    assert.equal(interval({ index: { available: true, state: "idle", stale: false } }), false);
+    globalThis.document.visibilityState = "visible";
+    useHistorySearch(hosts, { ...options, query: "" });
+    assert.equal(queries[0].enabled, false);
+    assert.equal(interval({ index: { available: true, state: "indexing", stale: true } }), false);
+    cleanup(); assert.equal(listeners.size, 0);
+  } finally { cleanup?.(); globalThis.document = originalDoc; }
+});

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
@@ -10,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const require = createRequire(import.meta.url);
 async function load(entry) {
-  const built = await build({ entryPoints: [entry], bundle: true, write: false, platform: "node", format: "cjs", external: ["@getpaseo/plugin", "zod"] });
+  const built = await build({ stdin: { contents: `export * from "./${entry}"; import * as all from "./${entry}"; export default all.default; export { connectDaemon } from "./server/daemon";`, resolveDir: process.cwd(), loader: "ts" }, bundle: true, write: false, platform: "node", format: "cjs", external: ["@getpaseo/plugin", "zod"] });
   const module = { exports: {} };
   new Function("require", "module", "exports", built.outputFiles[0].text)(require, module, module.exports);
   return module.exports;
@@ -28,7 +29,7 @@ async function isolated(run) {
   process.env.CODEX_HOME = join(root, "codex");
   process.env.PASEO_AGENTS_HISTORY_DB = join(root, "index", "search.sqlite");
   const agent = async (id, extra) => {
-    const dir = join(process.env.PASEO_HOME, "agents", "bucket");
+    const dir = join(process.env.PASEO_HOME, "daemon", "agents", "bucket");
     await mkdir(dir, { recursive: true });
     await writeFile(join(dir, `${id}.json`), JSON.stringify({ id, provider: "claude", cwd: "/fixture", createdAt: "2026-10-01T00:00:00Z", ...extra }));
   };
@@ -58,7 +59,7 @@ async function start(read) {
   }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
   const invoke = async (name, input) => {
     const { contract, callback } = handlers.get(name);
-    return contract.output.parse(await callback(contract.input.parse(input), {}));
+    return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() }));
   };
   const push = (next) => { for (const listener of listeners) listener(next); };
   const listed = async () => (await invoke("agents-history.list", {})).agents.map((agent) => agent.id).sort();
@@ -74,6 +75,7 @@ test("helper agents are hidden by default and shown again when the setting is of
   await agent("null-labels", { title: "No labels", labels: null });
   await agent("internal", { internal: true });
   const census = await load("server/census.ts");
+  census.connectDaemon(fakeDaemon());
   const ids = async (options) => (await census.loadAgentRecords(options)).map((record) => record.id).sort();
   const visible = ["null-labels", "other-role", "real"];
   const all = ["herald", ...visible];

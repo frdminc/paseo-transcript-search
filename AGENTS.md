@@ -10,6 +10,7 @@ Paseo 0.14.0 or newer. This is a trusted plugin with independent client and serv
 - **Attach to <session>** (Paseo 0.16): `/recall` passes screen params `from` (agent id) and `fromTitle`. The preview fills that session's composer, or the focused one, through `client.composers(selector)` (`client/attach-target.ts`), using `transcript-search.attach-item` (`attachItemFor` in `server/attach.ts`, the same item the + menu builds) on the result's host. There is no target on 0.15, or when nothing resolves; Copy stays the 0.15 path.
   - A plugin screen gets no provider for the host's state or composer hooks (`useAgent`, `useComposers`, …). They throw, and on 0.16 that blanked the screen. Reach host state from the screen through plain `client` calls, guarded with try/catch, or through screen params. `test/attach-target.test.mjs` fails on any of those hooks in `client/`.
   - On the client, `SessionResult.key` and `result.agent.id` are host-scoped (`["host","id"]`). RPCs take the raw id: unwrap it with `sourceKey(key).id` (`attachRequest` in `shared/results.ts`). A scoped id finds no session on the server.
+- The agent search tool answers any query with a word in it from the index's contentless `lines` table (`server/phrase-search.ts`), which covers every classified line, tool output included. A candidate is read back from its file at the stored byte offset and kept only when the literal phrase is there (case-insensitive, any whitespace run matches any other). Bytes the index has not reached are scanned directly, newest session first, inside a time budget; what is left is reported (`incomplete`, `unscannedBytes`), never dropped silently or turned into an error. Grep stays the path for a Node without SQLite and for punctuation-only queries, and a timed-out grep returns the hits it found.
 - Agent tools (`server/native-tools.ts`): `transcript_search_conversations` and `transcript_read_conversation`, injected through `agent.session_open`. Their chat rows are `client/chat.tsx` with the parsing in `shared/chat.ts`; match tool names by suffix (`mcp__paseo__…`, `paseo.…`).
 - Runtime dependencies come from Paseo; install only development dependencies.
 - All session records and transcripts remain on the daemon host. Never commit them, credentials, indexes, logs, daemon configuration, or local machine paths.
@@ -18,47 +19,36 @@ Paseo 0.14.0 or newer. This is a trusted plugin with independent client and serv
 - The grep and FTS5 engines, their limits, batching and the index schema are behaviour, not presentation: UI work must not change them. Presentation-only clean-up (for example Codex's JSON envelope around shell output) belongs in `shared/snippet-text.ts`, not in `server/snippets.ts`, whose classifier also feeds the index.
 - Search every selected session in bounded batches. Do not silently restore the old 2,000-session cutoff.
 - Session records may have a null persistence value; include them as unavailable rather than dropping them from history.
-- Build the optional SQLite index only when ranked search requests it. Plain-word queries ask for ranked search under either sort (the sort only orders: `matchSettings` and `ranksByScore` in `shared/`); regex and Match case grep and require no index.
+- Sessions, workspaces and projects come from the daemon (`server/daemon.ts`), never from files under `$PASEO_HOME`: Paseo 0.23 moved those records into its database. A list that fails or stops early throws; never turn it into an empty one. Each listing opens its own connection with Paseo's client, because the client Paseo hands to plugins can't declare `projectless_workspaces` and the daemon then leaves out chats without a project, also by ID. If that connection can't be made, it lists through the entry's client (`server.paseo`, 0.23; a call's client closes with the call) or, on older versions, the call's.
+- **A failed lookup is never "none".** Records listed without that own connection carry `incomplete` (the reason). A chat they lack may exist, so a lookup by ID must call `assertWholeList` before it says a session is gone, and a list or search shown to a person or an agent must say what is missing.
+- Never list archived chats with `agents.list` on the plugin's own connection: on Paseo 0.23 each page then reads every chat Paseo has and blocks it meanwhile. `listChats` in `server/daemon.ts` uses the history request, once for the whole list and then only for the chats updated since the last read (whole again every 10 minutes, for deletions).
+- Never read timelines in bulk: for a chat without stored history the daemon starts its provider to answer.
+- **A session missing from the list is not proof that it was deleted.** Paseo leaves out chats whose project is gone, and those without a project when the plugin has no connection of its own. It hides the files of a chat whose provider is off. The sync refuses an empty list, and drops a file's rows only when the transcript is gone from disk or the chat went on in another session of the same provider. `test/daemon-records.test.mjs` holds this for 0.22.4 and 0.23.0.
+- Paseo tells plugins only the session a chat is on now. The files from before a provider switch are remembered from the index (`filesBeforeSwitch` in `server/transcripts.ts`); parse every file with `TranscriptFile.provider`, never the record's current provider.
+- Build the optional SQLite index only when ranked search or the agent search tool requests it. Plain-word queries ask for ranked search under either sort (the sort only orders: `matchSettings` and `ranksByScore` in `shared/`); regex and Match case grep and require no index.
 - Release intervals, registrations, subprocesses, and the SQLite handle during cleanup. Never restart the Paseo daemon to load changes; reload only this plugin.
 - Verify with `npm ci`, `npm run verify`, `npm pack --dry-run`, a plugin reload, RPC probes, and desktop/mobile UI checks (1440 and 390, light and dark, two hosts, plus an offline host, a host without the plugin and a failing search). The tests must use isolated provider and Paseo data directories.
 
 ## Automated npm releases
 
 - The public install command is `paseo plugin install paseo-transcript-search`. Keep it in the README and keep Other plugins as its final section.
-- Releases need Tom's manual permission. Features and fixes ship as betas (`X.Y.Z-beta.N`, npm `beta` tag) by default. A stable version, npm `latest`, or a hotfix needs Tom's explicit OK for that exact version before it is tagged; never infer it from a plan.
+- Release permission (Tom, 2026-12-08: "Please don't release minor version before me approving the release notes in an rc" / "patch versions are fine, I trust you"). Features and fixes ship as betas (`X.Y.Z-beta.N`, npm `beta` tag) by default; betas need no ask. A minor or major stable (`X.Y.0`, npm `latest`) ships only after an rc (`X.Y.0-rc.N`) carried its final curated notes, was installed, and Tom approved those notes: cut the rc, install it, tell him, and wait. His OK naming the version is not enough on its own; never infer it from a plan. A patch (fixes only) needs no per-version ask: beta first, then tell Tom it shipped. A hotfix is a patch too and needs no ask either (Tom, 2026-12-05: "If it's not that hard I give you perms to release a patch by yourself"); it may skip its own beta when the fixed code already ran live in a beta. Tell Tom after it ships.
 - Update package.json and package-lock.json together for a release. Tag the exact clean main commit as vX.Y.Z (or vX.Y.Z-beta.N) and push the tag.
-- **Betas.** `publish-npm.yml` publishes any version containing `-` with `--tag beta` (`scripts/check-dist-tag.mjs`), then verifies after publishing, on the retry path too, that the expected dist-tag points at the version and that a prerelease is never `latest`. Mark the GitHub release as a prerelease (`gh release create vX.Y.Z-beta.N --prerelease --latest=false`). Install with `paseo plugin update transcript-search --version X.Y.Z-beta.N` (the plugin id, not the package name). `test/release-channel.test.mjs` guards the publish command and the post-publish check.
+- **Betas.** The publish workflow puts it on npm's `beta` dist-tag and marks the GitHub release a prerelease (see Release notes and channels). Install with `paseo plugin update transcript-search --version X.Y.Z-beta.N` (the plugin id, not the package name).
 - .github/workflows/publish-npm.yml validates the tag, runs verification and package inspection, and publishes with npm Trusted Publishing through GitHub OIDC. Do not publish manually.
 - Keep npm publisher permissions scoped to tomgrin10/paseo-transcript-search and publish-npm.yml. No long-lived npm token is needed in GitHub.
 - Wait for the workflow and registry integrity check before creating a GitHub release or updating an installed copy. Test the bare package-name installer in an isolated Paseo home; never restart the user's daemon.
 
-## Release notes
+**After every stable, update the plugin's listing.** As soon as npm's `latest` shows the new stable (never a beta or an rc), open a PR on [getpaseo/plugins](https://github.com/getpaseo/plugins) titled `Bump tomgrin10/transcript-search to X.Y.Z`. Don't wait for the registry's bump bot. In `plugins/tomgrin10/transcript-search.json`, repin the artifact (version, `resolved` and `integrity` from npm), set `repository.commit` to the commit `vX.Y.Z` points to and `reviewedAt` to now. Replace the previous release's review evidence: rewrite every `passed` entry that names the old version (the `integrity` summary at least) for the new tarball, and point `review.reviewUrl` at the new PR once it is open (a second commit on the same branch). Then compare the old and new npm tarballs and update the `review` block to match what the new version does: a `changes` entry, plus every capability, note or dependency entry the release widens ([REVIEW.md](https://github.com/getpaseo/plugins/blob/main/REVIEW.md)). Never understate it. Run `npm run validate -- --changed --online` there, open the PR, and never merge it or nudge the maintainers. If the icon, name, description or screenshots changed, check that https://paseo.sh/plugins/tomgrin10/transcript-search shows the new ones too.
 
-Every GitHub release, betas included, shows real notes in one shape across Tom's plugins. `scripts/release-notes.mjs`
-(identical in each repo; keep the copies in sync) builds the body and the publish workflow creates the release with it:
+## Release notes and channels
 
-```
-<summary or "## What's new in X.Y.Z-beta.N">
+Publishing runs paseo-plugin-kit's reusable workflow (`.github/workflows/publish-npm.yml` calls `tomgrin10/paseo-plugin-kit/.github/workflows/publish-npm.yml@vX`). It uses the `paseo-kit` bin from the `paseo-plugin-kit` devDependency. Bump the workflow tag and the devDependency together.
 
-### New        what a user can now do
-### Improved   what got better
-### Fixed      what stopped going wrong
-
-## Install     the command for that channel, the Paseo minimum
-```
-
-- **Betas** are generated: the titles of the PRs merged since the previous tag, grouped by their prefix (`feat` is New,
-  `fix` is Fixed, anything else user-visible is Improved). `docs`, `chore`, `ci`, `test`, `refactor` and `build`
-  PRs, bots, merge lines and raw commit text never appear. So write PR titles as a sentence a user can read:
-  `fix: remember which Follow-up plugin id answered`. No PR numbers, no em dashes.
-- **Stable and rc** are curated: add `release-notes/<version>.md` (an rc uses its final version's file) before tagging. One
-  summary sentence, then `### New`, `### Improved`, `### Fixed` with plain-words bullets for the person using the plugin,
-  grouped by what they get and merged across every beta since the last stable. Omit empty groups. The publish workflow
-  runs `node scripts/release-notes.mjs --check <tag>` first and fails a stable or rc tag that has no file, before anything
-  is published.
-- Releases that already exist: edit the body with `gh release edit <tag> --notes-file <file>`. Never touch the tag, assets
-  or the prerelease/latest flags. In-app What's new popups stay major-only; this is GitHub only.
-- `node --test scripts/release-notes.test.mjs` covers the generator and runs in `verify`.
+- **Channels.** A version with a prerelease part (`X.Y.Z-beta.N`, `-rc.N`) publishes to npm's `beta` dist-tag and is a GitHub prerelease. A stable version publishes to `latest`. After publishing, on the retry path too, `paseo-kit check-dist-tag` fails the run if the dist-tag is wrong or a prerelease is `latest`.
+- **Betas** get generated notes: the titles of the PRs merged since the previous tag, grouped `feat` → New, `fix` → Fixed, anything else user-visible → Improved. `docs`, `chore`, `ci`, `test`, `refactor` and `build` PRs, bots and merge lines are dropped. So write PR titles as a sentence a user can read: `fix: remember which Follow-up plugin id answered`. No PR numbers, no em dashes.
+- **Stable and rc** need curated notes: add `release-notes/<version>.md` (an rc uses its final version's file) before tagging. Start with one summary sentence, then `### New`, `### Improved` and `### Fixed` with plain-words bullets, grouped by what the user gets and merged across every beta since the last stable, omitting empty groups. `paseo-kit release-notes --check <tag>` fails such a tag before anything is published.
+- The workflow creates the GitHub release, or updates an existing one, with that body. Preview it with `npx paseo-kit release-notes <tag>`. In-app What's new popups stay major-only; this is GitHub only.
 
 ## Public repo: no real identifiers
 
@@ -74,3 +64,12 @@ This repository is public, and so is everything built from it: npm packages, rel
 - Index-status queries and host-identity retries pause while the app is hidden. Web document visibility lives in `client/web.ts`; `client/use-app-visible.ts` handles native AppState and releases listeners when a screen or installation unmounts.
 
 - Display settings use the kit subscription feed, with a one-minute read only while unavailable. Release the feed on unload. Vendored settings-feed modules must match the pinned kit; edit the kit first.
+
+## Screenshots
+
+Screenshots live in one place, so nobody has to hunt for them and nothing stray ships in the package.
+
+- **README and listing images** (cover, plugin page media, release-note images): `docs/media/`, shipped in the package.
+- **Every other screenshot** (PR evidence, before/after pairs, review renders): `docs/screenshots/<topic>/`, not in
+  package.json `files`. Never `docs/pr/`, `docs/evidence/`, `.github/pr-media/` or a new folder per feature.
+- Both use synthetic data only (see above).

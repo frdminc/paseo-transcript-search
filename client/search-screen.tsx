@@ -14,6 +14,7 @@ import { SessionRow } from "./results";
 import { FilterRow, type SearchKey, SearchField } from "./search-bar";
 import { useSearchState } from "./search-state";
 import { Empty, HostNotices, InstallHint, ListSkeleton, RecentSearches, StatusLine, SUGGESTION_LABELS } from "./states";
+import type { HostSearchState } from "./use-search";
 
 type Item = { kind: "group"; key: string; label: string; count: number } | { kind: "session"; key: string; result: SessionResult };
 
@@ -93,14 +94,17 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings, 
   const setQuery = (query: string) => s.setFilters({ ...s.filters, query });
   const filtersOn = activeFilterCount(s.filters, s.hostIds);
   // Hosts are counted by the sessions shown (name matches included), not only transcript hits.
-  const searchStates = useMemo(() => {
+  const searchStates = useMemo<HostSearchState[]>(() => {
     const counts = new Map<string, number>();
     for (const result of s.results) counts.set(result.host.id, (counts.get(result.host.id) ?? 0) + 1);
-    return s.search.hostStates.map((host) => ({ ...host, count: counts.get(host.id) ?? 0 }));
-  }, [s.results, s.search.hostStates]);
+    return [
+      ...s.search.hostStates.map((host) => ({ ...host, count: counts.get(host.id) ?? 0 })),
+      ...s.pendingHistoryHosts.map((host) => ({ id: host.serverId, label: host.label, state: "loading" as const, count: 0, sessions: 0 })),
+    ];
+  }, [s.results, s.search.hostStates, s.pendingHistoryHosts]);
   const failures = s.regexError ? [] : searchStates.filter((host) => host.state === "failed");
   const partial = searchStates.filter((host) => host.state === "partial");
-  const searching = s.searchable && s.search.waiting;
+  const searching = s.searchable && (s.search.waiting || s.pendingHistoryHosts.length > 0);
   const sheetResult = sheet ? s.results.find((result) => result.key === sheet.key) ?? null : null;
   const fallbackNote = searchStates.some((host) => host.fallback) ? "grep answered while the index builds" : searchStates.some((host) => host.relaxed) ? "no session had every word; showing any word" : null;
 
@@ -116,14 +120,14 @@ export function SearchScreen({ theme, layout, navigation, params, openSettings, 
     </View>
     {s.regexError ? <Text accessibilityRole="alert" style={[t.meta, { color: c.statusDanger }]}>That regular expression doesn't parse: {s.regexError}</Text> : null}
     <FilterRow filters={s.filters} onChange={s.setFilters} hosts={s.options.hosts} hostIds={s.hostIds} onHosts={s.setHostIds} providers={s.options.providers} projects={s.options.projects} labels={s.options.labels} theme={theme} compact={compact} scroll={narrowFilters} />
-    {s.history.isPending || s.regexError || (s.searchable && !searching && s.results.length === 0) ? null : <StatusLine theme={theme} sessions={s.searchable ? s.searchableSessions : s.results.length} hosts={s.scopeHostLabels} query={s.searchable ? s.shownQuery ?? s.filters.query : null}
+    {s.regexError || (s.searchable && !searching && s.results.length === 0) ? null : <StatusLine theme={theme} sessions={s.searchable ? s.searchableSessions : s.results.length} hosts={s.scopeHostLabels} query={s.searchable ? s.shownQuery ?? s.filters.query : null}
       searching={searching} results={s.results.length} hostStates={searchStates} unsearchable={s.unsearchable} note={s.indexNote ?? fallbackNote}
       issues={s.history.issues} refreshing={s.history.isFetching && !s.history.isPending} onRefresh={() => { void s.history.refetch(); void s.search.refetch(); }} />}
     <HostNotices theme={theme} issues={s.history.issues} failures={failures} partial={partial} compact={compact} onRetry={() => { void s.history.refetch(); void s.search.refetch(); }} />
   </View>;
 
   const empty = (() => {
-    if (s.history.isPending) return <ListSkeleton theme={theme} />;
+    if (s.history.isPending || s.pendingHistoryHosts.length > 0) return <ListSkeleton theme={theme} rows={4} />;
     if (s.history.successfulHosts.length === 0) {
       return <Empty theme={theme} icon="ServerOff" title={s.history.hosts.length === 0 ? "Connect a Paseo host to search its sessions" : "No host can be searched yet"}
         detail={s.history.hosts.length === 0 ? null : "Install Transcript Search on each host you want to search, then refresh."}>

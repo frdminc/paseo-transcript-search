@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { type FileHandle, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { paseoHome } from "./paseo-home";
 
@@ -23,8 +24,8 @@ import { paseoHome } from "./paseo-home";
  * Reasoning, system and synthetic messages, compaction summaries and file attachments are not
  * exported: nobody typed or read them as part of the conversation.
  *
- * Freshness: every resolution hashes the session's rows as stored (each message and part row's
- * key, order and raw `data`, streamed one row at a time) and compares that with the hash the export
+ * Freshness: after a database change we hash the stored rows (each message and part row's
+ * key, order and raw `data`, streamed one row at a time) and compare that with the hash the export
  * was made from. Any insert, delete, reset or in-place replacement changes it, whatever happens to
  * the row's timestamps. The export is then rebuilt, and the file is only replaced when the exported
  * text differs, so the indexer re-reads it only when something searchable changed.
@@ -123,6 +124,56 @@ function closeQuietly(db: DatabaseSync): void {
   }
 }
 
+// SQLite's data_version is comparable only on the same connection. Keep one idle
+// reader per source (no open transaction), never a version number on disk.
+// A commit invalidates all session fingerprints, including same-length edits
+// and WAL writes that leave both the database mtime and row timestamps alone.
+interface SourceWatch {
+  db: DatabaseSync;
+  identity: string;
+  version: number;
+  fingerprints: Map<string, string>;
+}
+
+const watches = new Map<string, SourceWatch>();
+let generation = 0;
+
+function forgetWatch(path: string): void {
+  const watch = watches.get(path);
+  if (watch) closeQuietly(watch.db);
+  watches.delete(path);
+}
+
+async function sourceWatch(path: string, started: number): Promise<SourceWatch | null> {
+  try {
+    const file = await stat(path, { bigint: true });
+    if (started !== generation) return null;
+    const identity = `${file.dev}:${file.ino}:${file.birthtimeNs}`;
+    let watch = watches.get(path);
+    if (watch && watch.identity !== identity) {
+      forgetWatch(path);
+      watch = undefined;
+    }
+    if (!watch) {
+      const db = openReadOnly(path);
+      if (!db) return null;
+      watch = { db, identity, version: -1, fingerprints: new Map() };
+      watches.set(path, watch);
+    }
+    const version = watch.db.prepare("PRAGMA data_version").get()?.["data_version"];
+    if (typeof version !== "number") throw new Error("Missing SQLite data_version");
+    if (version !== watch.version) {
+      watch.version = version;
+      // Replace rather than clear: a previous resolution may still be running.
+      watch.fingerprints = new Map();
+    }
+    return watch;
+  } catch {
+    forgetWatch(path);
+    return null;
+  }
+}
+
 function tablesOf(db: DatabaseSync): Set<string> {
   const names = new Set<string>();
   try {
@@ -150,22 +201,23 @@ function layoutOf(db: DatabaseSync, sessionId: string): Layout | null {
   return null;
 }
 
-async function locateSession(sessionId: string, fresh: boolean): Promise<SessionLocation | null> {
+async function locateSession(sessionId: string, fresh: boolean, started: number): Promise<SessionLocation | null> {
   const cached = locations.get(sessionId);
   if (!fresh && cached && Date.now() - cached.at < (cached.value ? LOCATION_TTL_MS : MISS_TTL_MS)) return cached.value;
   let found: SessionLocation | null = null;
   for (const path of await listDatabases()) {
-    const db = openReadOnly(path);
+    const watch = await sourceWatch(path, started);
+    const db = watch?.db ?? openReadOnly(path);
     if (!db) continue;
     try {
       const layout = layoutOf(db, sessionId);
       if (layout) found = { path, layout };
     } finally {
-      closeQuietly(db);
+      if (!watch) closeQuietly(db);
     }
     if (found) break;
   }
-  locations.set(sessionId, { at: Date.now(), value: found });
+  if (started === generation) locations.set(sessionId, { at: Date.now(), value: found });
   return found;
 }
 
@@ -389,11 +441,24 @@ function temporaryPath(path: string): string {
   return `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
 }
 
+// Two plugin instances can refresh the same export during reload. Windows may
+// briefly deny replacing the destination while the other rename completes.
+async function publish(temporary: string, path: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rename(temporary, path);
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM" || attempt >= 2) throw error;
+      await delay(20);
+    }
+  }
+}
+
 async function writeAtomically(path: string, content: string): Promise<void> {
   const temporary = temporaryPath(path);
   try {
     await writeFile(temporary, content, { mode: 0o600 });
-    await rename(temporary, path);
+    await publish(temporary, path);
   } catch (error) {
     await unlink(temporary).catch(() => {});
     throw error;
@@ -402,19 +467,31 @@ async function writeAtomically(path: string, content: string): Promise<void> {
 
 type ExportOutcome = { path: string } | { missing: true } | null;
 
-async function exportSession(location: SessionLocation, sessionId: string): Promise<ExportOutcome> {
+async function exportSession(location: SessionLocation, sessionId: string, started: number): Promise<ExportOutcome> {
   const directory = opencodeCacheDirectory();
   const cachePath = join(directory, `${sessionId}.jsonl`);
   const metaPath = `${cachePath}.meta`;
-  const db = openReadOnly(location.path);
-  if (!db) return null;
+  const previous = await readMeta(metaPath);
+  const cached = await exists(cachePath);
+  const watch = await sourceWatch(location.path, started);
+  const fingerprints = watch?.fingerprints;
+  const key = `${location.layout}:${sessionId}`;
+  const known = fingerprints?.get(key);
+  if (known && previous?.fingerprint === known && cached) return { path: cachePath };
+
+  // Only synchronous reads use the shared connection. Streaming an export can
+  // yield with a statement open and needs its own snapshot.
+  let db: DatabaseSync | null = null;
   try {
-    const current = fingerprint(db, location, sessionId);
+    const reader = watch?.db ?? (db = openReadOnly(location.path));
+    if (!reader) return null;
+    const current = fingerprint(reader, location, sessionId);
     if (current === null) return { missing: true };
-    const previous = await readMeta(metaPath);
-    const cached = await exists(cachePath);
+    fingerprints?.set(key, current);
     if (previous?.fingerprint === current && cached) return { path: cachePath };
 
+    db ??= openReadOnly(location.path);
+    if (!db) return null;
     await mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = temporaryPath(cachePath);
     let file: FileHandle | null = null;
@@ -446,7 +523,7 @@ async function exportSession(location: SessionLocation, sessionId: string): Prom
       const contentHash = hash.digest("hex");
       // Unchanged text keeps the file (and its mtime), so the index has nothing to re-read.
       if (!cached || previous?.contentHash !== contentHash) {
-        await rename(temporary, cachePath);
+        await publish(temporary, cachePath);
         kept = true;
       }
       await writeAtomically(metaPath, JSON.stringify({ format: EXPORT_FORMAT, fingerprint: current, contentHash }));
@@ -459,18 +536,27 @@ async function exportSession(location: SessionLocation, sessionId: string): Prom
     console.warn(`[agents-history] could not export an OpenCode session: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   } finally {
-    closeQuietly(db);
+    if (db) closeQuietly(db);
   }
 }
 
+/** The list needs only a unique file key and session presence. Never read
+ * transcript contents from this path without resolving the export first. */
+export async function opencodeTranscriptKey(sessionId: string): Promise<string | null> {
+  if (!SAFE_ID.test(sessionId)) return null;
+  const location = await locateSession(sessionId, true, generation);
+  return location ? join(opencodeCacheDirectory(), `${sessionId}.jsonl`) : null;
+}
+
 async function resolveFresh(sessionId: string): Promise<string | null> {
-  let location = await locateSession(sessionId, false);
+  const started = generation;
+  let location = await locateSession(sessionId, false, started);
   if (!location) return null;
-  let outcome = await exportSession(location, sessionId);
+  let outcome = await exportSession(location, sessionId, started);
   if (outcome && "missing" in outcome) {
     // The session moved (for example, imported from the legacy tables) or was deleted.
-    location = await locateSession(sessionId, true);
-    outcome = location ? await exportSession(location, sessionId) : null;
+    location = await locateSession(sessionId, true, started);
+    outcome = location ? await exportSession(location, sessionId, started) : null;
   }
   return outcome && "path" in outcome ? outcome.path : null;
 }
@@ -489,7 +575,9 @@ export function resolveOpencodeTranscript(sessionId: string | null | undefined):
   return promise;
 }
 
-/** Forgets cached session locations. */
+/** Close idle readers and discard locations and fingerprints together. */
 export function clearOpencodeCaches(): void {
+  generation++;
   locations.clear();
+  for (const path of watches.keys()) forgetWatch(path);
 }

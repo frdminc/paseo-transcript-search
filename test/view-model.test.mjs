@@ -139,3 +139,15 @@ test("Attach asks the result's host by the raw agent id, never the host-scoped k
   assert.equal(isSameSession(result, JSON.stringify(["srv_a", "past-retries"])), false, "from is a raw id; only the raw id compares");
   assert.equal(isSameSession(result, null), false);
 });
+
+test("the call's MCP server and tool (Paseo 0.20.3) decide first, the name stays the fallback", async () => {
+  const { toolRow, transcriptToolName } = await load("shared/chat.ts");
+  // Paseo names the tool on the call, so a spelling the name pattern doesn't know still lands.
+  assert.equal(transcriptToolName("paseo_transcript_search", { server: "paseo", tool: "transcript_search_conversations" }), "search");
+  assert.equal(transcriptToolName("odd-spelling", { server: "lore-index", tool: "transcript_read_conversation" }), "read");
+  // When Paseo names another tool, a name that looks like ours doesn't win.
+  assert.equal(transcriptToolName("mcp__paseo__transcript_search_conversations", { server: "paseo", tool: "list_agents" }), null);
+  // No identity (older daemon, or Paseo couldn't split the name): the name decides, as before.
+  assert.equal(transcriptToolName("mcp__paseo__transcript_read_conversation", undefined), "read");
+  assert.equal(toolRow("paseo_transcript_search", "running", { input: { query: "quokka" } }, null, { server: "paseo", tool: "transcript_search_conversations" })?.tool, "search");
+});

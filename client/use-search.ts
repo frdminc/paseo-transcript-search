@@ -4,16 +4,19 @@ import { type AgentMatch, DEFAULT_PER_AGENT_LIMIT, type SearchMode, searchHistor
 import { hostKey, mergeSearch, scopeSearch, sourceKey } from "../shared/host-model";
 import { searchAll } from "../shared/search-all";
 import { rpcForHost, type SearchHost } from "./federation";
+import { useAppVisible } from "./use-app-visible";
 
 /** Short enough to feel live, long enough not to start a grep per keystroke. */
 const DEBOUNCE_MS = 250;
+const IDLE_REFETCH_MS = 30_000;
 export const MIN_QUERY_LENGTH = 2;
+export function searchQueryKey(hostId: string) { return ["agents-history", "search", hostId] as const; }
 export function isSearchable(query: string): boolean { return query.trim().length >= MIN_QUERY_LENGTH; }
 
 /** How one host's part of a search went. `partial` hit the output cap; results are incomplete. */
 export interface HostSearchState {
   id: string; label: string;
-  state: "searching" | "done" | "partial" | "failed";
+  state: "loading" | "searching" | "done" | "partial" | "failed";
   /** Sessions with a match on this host. */
   count: number;
   /** Sessions asked about on this host. */
@@ -30,6 +33,7 @@ export interface SearchOptions {
 }
 
 export function useHistorySearch(hosts: readonly SearchHost[], options: SearchOptions) {
+  const visible = useAppVisible();
   const clientKey = useRef(`${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`).current;
   const [debouncedQuery, setDebouncedQuery] = useState(options.query);
   useEffect(() => {
@@ -44,7 +48,7 @@ export function useHistorySearch(hosts: readonly SearchHost[], options: SearchOp
     return ids.length ? [{ ...host, ids }] : [];
   });
   const queries = useQueries({ queries: targets.map(host => ({
-    queryKey: ["agents-history", "search", host.serverId, host.generation, debouncedQuery, options.mode, options.regex, options.caseSensitive, host.ids] as const,
+    queryKey: [...searchQueryKey(host.serverId), host.generation, debouncedQuery, options.mode, options.regex, options.caseSensitive, host.ids] as const,
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const result = await searchAll(input => rpcForHost(host.serverId)(searchHistory, input), {
         query: debouncedQuery, mode: options.mode, regex: options.regex, caseSensitive: options.caseSensitive,
@@ -53,10 +57,17 @@ export function useHistorySearch(hosts: readonly SearchHost[], options: SearchOp
       if (result.error?.code === "busy" || result.error?.code === "superseded") throw new Error(result.error.message);
       return scopeSearch(host.serverId, result);
     },
-    enabled,
-    staleTime: 60_000,
-    // grep stood in while the index was empty: ask again until the ranked answer is there.
-    refetchInterval: (query: { state: { data?: { fallback?: string } } }) => (query.state.data?.fallback === "index-empty" ? 3_000 : false),
+    enabled: enabled && visible,
+    staleTime: IDLE_REFETCH_MS,
+    // Catch up quickly, then keep a visible query fresh as more turns are written.
+    refetchInterval: (query: { state: { data?: { fallback?: string; index?: { available?: boolean; state?: string; stale?: boolean } } } }) => {
+      if (!enabled || !visible || options.mode !== "ranked") return false;
+      const data = query.state.data;
+      if (data?.fallback === "index-empty") return 3_000;
+      if (data?.index?.available && (data.index.state !== "idle" || data.index.stale)) return 3_000;
+      if (data?.index?.available) return IDLE_REFETCH_MS;
+      return false;
+    },
     retry: 1,
     retryDelay: 1_000,
   })) });

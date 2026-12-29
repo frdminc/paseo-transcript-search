@@ -1,8 +1,5 @@
-import type { Dirent } from "node:fs";
-import { readFile, readdir, stat } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import type { RpcOutput } from "@getpaseo/plugin";
-import { z } from "zod";
 import type {
   AgentStatus,
   AgentSummary,
@@ -11,186 +8,196 @@ import type {
   listHistory,
 } from "../shared/contracts";
 import { AGENT_STATUSES } from "../shared/contracts";
-import { paseoHome } from "./paseo-home";
-import { resolveTranscripts } from "./transcripts";
+import { type AgentEntry, type DaemonRecords, type ProjectEntry, type WorkspaceEntry, assertWholeList, readDaemonRecords } from "./daemon";
+import { transcriptAvailability } from "./transcripts";
 
 /**
- * The plugin SDK lists only live workspaces and cannot see archived ones, so the census comes
- * from the daemon's own records on disk: the workspace and project registries under
- * `$PASEO_HOME/projects` and one JSON file per agent under `$PASEO_HOME/agents`. Files are
- * re-parsed only when their size or mtime moves.
+ * The history's sessions, workspaces and projects, built from what the daemon lists. Its workspace
+ * list has only live workspaces; an archived one is rebuilt from the placement its agents carry.
  *
- * Agent records carry provider credentials in `persistence.metadata`. The record schema below
- * does not declare that field, so zod strips it at parse time and it never reaches a summary.
- * Raw records are never logged.
+ * An agent's persistence handle carries provider credentials in `metadata`. Records are built field by
+ * field without it, so it never reaches a summary, and raw entries are never logged.
  */
 
-const LOG_PREFIX = "[agents-history]";
 /** How many agents resolve their transcript files at once. */
 const RESOLVE_CONCURRENCY = 16;
+/** One search reads the records several times; within this time they share one listing. */
+const RECORDS_TTL_MS = 15_000;
 
-const WorkspaceRecordSchema = z.object({
-  workspaceId: z.string(),
-  projectId: z.string().nullable().optional(),
-  cwd: z.string(),
-  kind: z.string().nullable().optional(),
-  displayName: z.string().nullable().optional(),
-  title: z.string().nullable().optional(),
-  branch: z.string().nullable().optional(),
-  createdAt: z.string().nullable().optional(),
-  updatedAt: z.string().nullable().optional(),
-  archivedAt: z.string().nullable().optional(),
-  pinnedAt: z.string().nullable().optional(),
-  autoArchivedChangeRequestUrl: z.string().nullable().optional(),
-  labels: z.array(z.string()).nullable().optional(),
-});
-export type WorkspaceRecord = z.output<typeof WorkspaceRecordSchema>;
-
-const ProjectRecordSchema = z.object({
-  projectId: z.string(),
-  rootPath: z.string(),
-  kind: z.string().nullable().optional(),
-  displayName: z.string().nullable().optional(),
-  customName: z.string().nullable().optional(),
-  archivedAt: z.string().nullable().optional(),
-});
-export type ProjectRecord = z.output<typeof ProjectRecordSchema>;
-
-const AgentRecordSchema = z.object({
-  id: z.string(),
-  provider: z.string(),
-  cwd: z.string(),
-  workspaceId: z.string().nullable().optional(),
-  createdAt: z.string(),
-  updatedAt: z.string().nullable().optional(),
-  lastActivityAt: z.string().nullable().optional(),
-  title: z.string().nullable().optional(),
-  lastStatus: z.string().nullable().optional(),
-  archivedAt: z.string().nullable().optional(),
-  internal: z.boolean().optional(),
-  // Agent labels, not the workspace labels above: a plugin marks the helpers it spawns here.
-  labels: z.record(z.string(), z.unknown()).nullish(),
-  config: z.object({ model: z.string().nullable().optional() }).optional(),
-  runtimeInfo: z.object({ model: z.string().nullable().optional() }).optional(),
-  persistence: z
-    .object({
-      provider: z.string().optional(),
-      sessionId: z.string().nullable().optional(),
-      nativeHandle: z.string().nullable().optional(),
-      // `metadata` is deliberately not declared: it holds credentials and is stripped here.
-    })
-    .nullish(),
-});
-export type AgentRecord = z.output<typeof AgentRecordSchema>;
-
-interface CachedFile<Value> {
-  mtimeMs: number;
-  size: number;
-  value: Value;
+export interface WorkspaceRecord {
+  workspaceId: string;
+  projectId: string | null;
+  cwd: string;
+  kind: string | null;
+  displayName: string | null;
+  title: string | null;
+  branch: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  archivedAt: string | null;
+  pinnedAt: string | null;
+  labels: string[];
 }
 
-let workspaceFile: CachedFile<WorkspaceRecord[]> | null = null;
-let projectFile: CachedFile<ProjectRecord[]> | null = null;
-const agentFiles = new Map<string, CachedFile<AgentRecord | null>>();
+export interface ProjectRecord {
+  projectId: string;
+  rootPath: string;
+  kind: string | null;
+  displayName: string | null;
+  customName: string | null;
+  archivedAt: string | null;
+}
+
+export interface SessionHandle {
+  provider?: string;
+  sessionId?: string | null;
+  nativeHandle?: string | null;
+}
+
+export interface AgentRecord {
+  id: string;
+  provider: string;
+  cwd: string;
+  workspaceId?: string | null;
+  createdAt: string;
+  updatedAt?: string | null;
+  lastActivityAt?: string | null;
+  title?: string | null;
+  status?: string | null;
+  archivedAt?: string | null;
+  /** Agent labels, not the workspace labels above: a plugin marks the helpers it spawns here. */
+  labels?: Record<string, unknown> | null;
+  model?: string | null;
+  persistence?: SessionHandle | null;
+}
+
+let cached: { at: number; records: CensusRecords } | null = null;
+let reading: Promise<CensusRecords> | null = null;
+/** Moves when the caches are cleared, so a listing in flight then is not kept. */
+let generation = 0;
 
 export function clearCensusCaches(): void {
-  workspaceFile = null;
-  projectFile = null;
-  agentFiles.clear();
+  cached = null;
+  reading = null;
+  generation += 1;
   hideHelpers = true;
 }
 
-function isMissing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
+function toAgentRecord({ agent }: AgentEntry): AgentRecord {
+  const { persistence } = agent;
+  return {
+    id: agent.id,
+    provider: agent.provider,
+    cwd: agent.cwd,
+    workspaceId: agent.workspaceId ?? null,
+    createdAt: agent.createdAt,
+    updatedAt: agent.updatedAt,
+    title: agent.title,
+    status: agent.status,
+    archivedAt: agent.archivedAt ?? null,
+    labels: agent.labels,
+    model: agent.model ?? null,
+    persistence: persistence
+      ? { provider: persistence.provider, sessionId: persistence.sessionId, nativeHandle: persistence.nativeHandle ?? null }
+      : null,
+  };
 }
 
-async function readCachedJson<Value>(
-  path: string,
-  cached: CachedFile<Value> | null | undefined,
-  parse: (raw: unknown) => Value,
-): Promise<CachedFile<Value> | null> {
-  let info: { mtimeMs: number; size: number };
-  try {
-    info = await stat(path);
-  } catch (error) {
-    if (isMissing(error)) return null;
-    throw error;
-  }
-  if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) return cached;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(await readFile(path, "utf8"));
-  } catch (error) {
-    if (isMissing(error)) return null;
-    throw error;
-  }
-  return { mtimeMs: info.mtimeMs, size: info.size, value: parse(raw) };
+function toWorkspaceRecord(entry: WorkspaceEntry): WorkspaceRecord {
+  return {
+    workspaceId: entry.id,
+    projectId: entry.projectId,
+    cwd: entry.workspaceDirectory ?? entry.projectRootPath ?? "",
+    kind: entry.workspaceKind,
+    displayName: entry.name,
+    title: entry.title ?? null,
+    // Newer than the SDK types this plugin builds with.
+    branch: (entry as WorkspaceEntry & { branch?: string | null }).branch ?? entry.gitRuntime?.currentBranch ?? null,
+    createdAt: entry.createdAt ?? null,
+    updatedAt: entry.activityAt,
+    archivedAt: null,
+    pinnedAt: entry.pinnedAt ?? null,
+    labels: entry.labels ?? [],
+  };
 }
 
-function parseRecordArray<Schema extends z.ZodType>(
-  schema: Schema,
-  fileName: string,
-): (raw: unknown) => z.output<Schema>[] {
-  return (raw) => {
-    if (!Array.isArray(raw)) {
-      console.warn(`${LOG_PREFIX} ${fileName} is not an array; treating as empty`);
-      return [];
-    }
-    const records: z.output<Schema>[] = [];
-    for (const candidate of raw) {
-      const parsed = schema.safeParse(candidate);
-      if (parsed.success) records.push(parsed.data);
-      else console.warn(`${LOG_PREFIX} ignoring invalid record in ${fileName}`);
-    }
+function toProjectRecord(entry: ProjectEntry): ProjectRecord {
+  return {
+    projectId: entry.projectId,
+    rootPath: entry.projectRootPath,
+    kind: entry.projectKind,
+    displayName: entry.projectDisplayName,
+    customName: entry.projectCustomName ?? null,
+    archivedAt: null,
+  };
+}
+
+function latest(a: string | null, b: string | null | undefined): string | null {
+  return (Date.parse(b ?? "") || 0) > (Date.parse(a ?? "") || 0) ? b ?? null : a;
+}
+
+function toCensusRecords(listed: DaemonRecords): CensusRecords {
+  const workspaces = new Map(listed.workspaces.map((entry) => [entry.id, toWorkspaceRecord(entry)]));
+  const projects = new Map(listed.projects.map((entry) => [entry.projectId, toProjectRecord(entry)]));
+  const archivedWorkspaces = new Set<WorkspaceRecord>();
+  const archivedProjects = new Set<ProjectRecord>();
+  const agents = new Map<string, AgentRecord>();
+  for (const entry of listed.agents) {
+    if (entry.agent.internal) continue;
+    const record = toAgentRecord(entry);
+    agents.set(record.id, record);
+    const placement = entry.project;
+    if (!record.workspaceId || !placement) continue;
+    const at = record.archivedAt ?? record.updatedAt ?? record.createdAt;
+    let workspace = workspaces.get(record.workspaceId);
+    if (!workspace) {
+      workspace = {
+        workspaceId: record.workspaceId,
+        projectId: placement.projectKey,
+        cwd: placement.checkout.cwd,
+        kind: null,
+        displayName: placement.workspaceName ?? null,
+        title: null,
+        branch: placement.checkout.currentBranch,
+        createdAt: null,
+        updatedAt: null,
+        archivedAt: at,
+        pinnedAt: null,
+        labels: [],
+      };
+      workspaces.set(record.workspaceId, workspace);
+      archivedWorkspaces.add(workspace);
+    } else if (archivedWorkspaces.has(workspace)) workspace.archivedAt = latest(workspace.archivedAt, at);
+    const project = projects.get(placement.projectKey);
+    if (!project) {
+      const added: ProjectRecord = {
+        projectId: placement.projectKey,
+        rootPath: placement.checkout.mainRepoRoot ?? placement.checkout.cwd,
+        kind: null,
+        displayName: placement.projectName,
+        customName: null,
+        archivedAt: at,
+      };
+      projects.set(added.projectId, added);
+      archivedProjects.add(added);
+    } else if (archivedProjects.has(project)) project.archivedAt = latest(project.archivedAt, at);
+  }
+  return { workspaces: [...workspaces.values()], projects: [...projects.values()], agents: [...agents.values()], ...(listed.incomplete ? { incomplete: listed.incomplete } : {}) };
+}
+
+/** Every record the daemon lists. A failed listing throws; it never turns into an empty one. */
+async function readRecords(fresh: boolean): Promise<CensusRecords> {
+  if (!fresh && cached && Date.now() - cached.at < RECORDS_TTL_MS) return cached.records;
+  if (reading) return reading;
+  const started = generation;
+  const current = readDaemonRecords().then(toCensusRecords);
+  reading = current;
+  try {
+    const records = await current;
+    if (started === generation) cached = { at: Date.now(), records };
     return records;
-  };
-}
-
-async function readWorkspaces(): Promise<WorkspaceRecord[]> {
-  const path = join(paseoHome(), "projects", "workspaces.json");
-  try {
-    workspaceFile = await readCachedJson(
-      path,
-      workspaceFile,
-      parseRecordArray(WorkspaceRecordSchema, "workspaces.json"),
-    );
-  } catch (error) {
-    if (!workspaceFile) throw error;
-    console.warn(`${LOG_PREFIX} could not re-read workspaces.json; keeping the last copy`);
-  }
-  return workspaceFile?.value ?? [];
-}
-
-async function readProjects(): Promise<ProjectRecord[]> {
-  const path = join(paseoHome(), "projects", "projects.json");
-  try {
-    projectFile = await readCachedJson(
-      path,
-      projectFile,
-      parseRecordArray(ProjectRecordSchema, "projects.json"),
-    );
-  } catch (error) {
-    if (!projectFile) throw error;
-    console.warn(`${LOG_PREFIX} could not re-read projects.json; keeping the last copy`);
-  }
-  return projectFile?.value ?? [];
-}
-
-function parseAgent(fileName: string): (raw: unknown) => AgentRecord | null {
-  return (raw) => {
-    const parsed = AgentRecordSchema.safeParse(raw);
-    if (parsed.success) return parsed.data;
-    console.warn(`${LOG_PREFIX} ignoring invalid agent record ${fileName}`);
-    return null;
-  };
-}
-
-async function listDirectory(path: string): Promise<Dirent[]> {
-  try {
-    return await readdir(path, { withFileTypes: true });
-  } catch (error) {
-    if (isMissing(error)) return [];
-    throw error;
+  } finally {
+    if (reading === current) reading = null;
   }
 }
 
@@ -214,40 +221,27 @@ function isHiddenHelper(record: AgentRecord): boolean {
 }
 
 /**
- * Every stored agent record, archived ones included, internal and (by default) helper agents excluded.
+ * Every agent record the daemon lists, archived ones included, internal and (by default) helper agents excluded.
  * Only the search index passes `includeHelpers`: it holds helpers too, so the setting applies at once
  * in both directions, and every ranked search is narrowed to the listed records when it runs.
  */
-export async function loadAgentRecords({ includeHelpers = false } = {}): Promise<AgentRecord[]> {
-  const root = join(paseoHome(), "agents");
-  const seen = new Set<string>();
-  const records: AgentRecord[] = [];
-  for (const directory of await listDirectory(root)) {
-    if (!directory.isDirectory()) continue;
-    const directoryPath = join(root, directory.name);
-    for (const entry of await listDirectory(directoryPath)) {
-      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-      const path = join(directoryPath, entry.name);
-      seen.add(path);
-      let cached: CachedFile<AgentRecord | null> | null;
-      try {
-        cached = await readCachedJson(path, agentFiles.get(path), parseAgent(entry.name));
-      } catch {
-        console.warn(`${LOG_PREFIX} could not read agent record ${entry.name}`);
-        cached = agentFiles.get(path) ?? null;
-      }
-      if (!cached) {
-        agentFiles.delete(path);
-        continue;
-      }
-      agentFiles.set(path, cached);
-      if (cached.value && !cached.value.internal && (includeHelpers || !isHiddenHelper(cached.value))) records.push(cached.value);
-    }
-  }
-  for (const path of [...agentFiles.keys()]) {
-    if (!seen.has(path)) agentFiles.delete(path);
-  }
-  return records;
+export async function loadAgentRecords({ includeHelpers = false, fresh = false } = {}): Promise<AgentRecord[]> {
+  const { agents } = await readRecords(fresh);
+  return agents.filter((record) => includeHelpers || !isHiddenHelper(record));
+}
+
+/**
+ * One session, listing again when it is newer than the shared listing (`fresh` skips that listing).
+ * Undefined only when Paseo's whole list lacks it.
+ */
+export async function findAgentRecord(agentId: string, { fresh = false } = {}): Promise<AgentRecord | undefined> {
+  const find = (records: CensusRecords) => records.agents.find((record) => record.id === agentId && !isHiddenHelper(record));
+  const shared = fresh ? undefined : find(await readRecords(false));
+  if (shared) return shared;
+  const records = await readRecords(true);
+  const found = find(records);
+  if (!found) assertWholeList(records);
+  return found;
 }
 
 function normalizeCwd(cwd: string): string {
@@ -261,32 +255,7 @@ function normalizeStatus(value: string | null | undefined): AgentStatus {
 }
 
 function toWorkspaceSummary(record: WorkspaceRecord): WorkspaceSummary {
-  return {
-    workspaceId: record.workspaceId,
-    projectId: record.projectId ?? null,
-    cwd: record.cwd,
-    kind: record.kind ?? null,
-    displayName: record.displayName ?? null,
-    title: record.title ?? null,
-    branch: record.branch ?? null,
-    createdAt: record.createdAt ?? null,
-    updatedAt: record.updatedAt ?? null,
-    archivedAt: record.archivedAt ?? null,
-    pinnedAt: record.pinnedAt ?? null,
-    autoArchivedChangeRequestUrl: record.autoArchivedChangeRequestUrl ?? null,
-    labels: record.labels ?? [],
-  };
-}
-
-function toProjectSummary(record: ProjectRecord): ProjectSummary {
-  return {
-    projectId: record.projectId,
-    displayName: record.displayName ?? null,
-    customName: record.customName ?? null,
-    rootPath: record.rootPath,
-    kind: record.kind ?? null,
-    archivedAt: record.archivedAt ?? null,
-  };
+  return { ...record, autoArchivedChangeRequestUrl: null };
 }
 
 export async function mapWithConcurrency<Item, Result>(
@@ -310,16 +279,15 @@ export interface CensusRecords {
   workspaces: WorkspaceRecord[];
   projects: ProjectRecord[];
   agents: AgentRecord[];
+  /** Why chats without a project are missing (`DaemonRecords.incomplete`). */
+  incomplete?: string;
 }
 
-/** The raw daemon records the census and the search index are both built from. */
-export async function loadCensusRecords(options: { includeHelpers?: boolean } = {}): Promise<CensusRecords> {
-  const [workspaces, projects, agents] = await Promise.all([
-    readWorkspaces(),
-    readProjects(),
-    loadAgentRecords(options),
-  ]);
-  return { workspaces, projects, agents };
+/** The records the census and the search index are both built from. */
+export async function loadCensusRecords(options: { includeHelpers?: boolean; fresh?: boolean } = {}): Promise<CensusRecords> {
+  const agents = await loadAgentRecords(options);
+  const { workspaces, projects, incomplete } = await readRecords(false);
+  return { workspaces, projects, agents, ...(incomplete ? { incomplete } : {}) };
 }
 
 export interface WorkspaceLookup {
@@ -350,37 +318,33 @@ export function resolveWorkspace(record: AgentRecord, lookup: WorkspaceLookup): 
   return lookup.byCwd.get(normalizeCwd(record.cwd)) ?? null;
 }
 
-export async function buildCensus(): Promise<RpcOutput<typeof listHistory>> {
-  const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords } =
-    await loadCensusRecords();
+export async function buildCensus(options: { fresh?: boolean } = {}): Promise<RpcOutput<typeof listHistory>> {
+  const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords, incomplete } =
+    await loadCensusRecords(options);
   const lookup = buildWorkspaceLookup(workspaceRecords);
 
   const agents = await mapWithConcurrency(agentRecords, RESOLVE_CONCURRENCY, async (record) => {
     const workspaceId = resolveWorkspace(record, lookup)?.workspaceId ?? null;
-    const resolution = await resolveTranscripts(record);
     const summary: AgentSummary = {
       id: record.id,
       workspaceId,
       provider: record.provider,
       title: record.title ?? null,
-      status: normalizeStatus(record.lastStatus),
+      status: normalizeStatus(record.status),
       archivedAt: record.archivedAt ?? null,
       createdAt: record.createdAt,
       lastActivityAt: record.lastActivityAt ?? record.updatedAt ?? null,
-      model: record.config?.model ?? record.runtimeInfo?.model ?? null,
-      transcript: {
-        searchable: resolution.files.length > 0,
-        ...(resolution.reason ? { reason: resolution.reason } : {}),
-        fileCount: resolution.files.length,
-      },
+      model: record.model ?? null,
+      transcript: await transcriptAvailability(record),
     };
     return summary;
   });
 
   return {
-    projects: projectRecords.map(toProjectSummary),
+    projects: projectRecords satisfies ProjectSummary[],
     workspaces: workspaceRecords.map(toWorkspaceSummary),
     agents,
     generatedAt: new Date().toISOString(),
+    ...(incomplete ? { incomplete } : {}),
   };
 }

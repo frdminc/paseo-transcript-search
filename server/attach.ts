@@ -3,6 +3,7 @@ import { type AgentMatch, MAX_SEARCH_AGENTS, type Snippet } from "../shared/cont
 import { shortDate } from "../shared/model";
 import type { SessionInfo } from "../shared/session-info";
 import { buildCensus } from "./census";
+import { assertWholeList } from "./daemon";
 import { excerptForAgent } from "./excerpt";
 import { runSearch } from "./search";
 import { messagesAsText, serverId, sessionHeading, sessionIndex } from "./sessions";
@@ -108,7 +109,10 @@ export interface AttachItemInput extends SearchUsed {
 export async function attachItemFor(input: AttachItemInput, signal?: AbortSignal): Promise<{ item: PluginAttachmentItem }> {
   const census = await buildCensus();
   const session = sessionIndex(census).get(input.agentId);
-  if (!session) throw new Error("That session is not on this host any more.");
+  if (!session) {
+    assertWholeList(census);
+    throw new Error("That session is not on this host any more.");
+  }
   const match: AgentMatch | null = input.snippet
     ? { agentId: input.agentId, snippets: [input.snippet], truncated: false, hitCount: Math.max(1, input.hitCount ?? 1) }
     : null;

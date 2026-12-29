@@ -30,11 +30,17 @@ export type ToolRow = z.infer<typeof ToolRowSchema>;
 
 const TOOL = /(?:^|__|\.|\/|:)(transcript_search_conversations|transcript_read_conversation)$/;
 
-/** `mcp__paseo__transcript_search_conversations` (Claude), `paseo.transcript_read_conversation` (Codex), or bare. */
-export function transcriptToolName(name: string): ToolRow["tool"] | null {
-  const match = TOOL.exec(name);
-  if (!match) return null;
-  return match[1] === "transcript_search_conversations" ? "search" : "read";
+/** The MCP server and tool Paseo 0.20.3+ puts on a tool call (`item.mcp`). Unset on older daemons. */
+export type McpTool = { server: string; tool: string };
+
+/**
+ * `mcp__paseo__transcript_search_conversations` (Claude), `paseo.transcript_read_conversation` (Codex), or bare.
+ * Paseo 0.20.3 names the server and tool on the call itself (`mcp`, getpaseo/paseo#12492): when it's set it decides,
+ * and the name is read only for older daemons or a call Paseo couldn't split.
+ */
+export function transcriptToolName(name: string, mcp?: McpTool | null): ToolRow["tool"] | null {
+  const tool = mcp && typeof mcp.server === "string" && typeof mcp.tool === "string" ? mcp.tool : TOOL.exec(name)?.[1];
+  return tool === "transcript_search_conversations" ? "search" : tool === "transcript_read_conversation" ? "read" : null;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -73,8 +79,8 @@ function snippetLine(snippet: unknown): { text: string; mark: [number, number] |
 }
 
 /** Builds a row from a tool call, or null when the call is not one of Transcript Search's. */
-export function toolRow(name: string, status: string, detail: unknown, error: unknown): ToolRow | null {
-  const tool = transcriptToolName(name);
+export function toolRow(name: string, status: string, detail: unknown, error: unknown, mcp?: McpTool | null): ToolRow | null {
+  const tool = transcriptToolName(name, mcp);
   if (tool === null) return null;
   const input = record(detail) && record(detail.input) ? detail.input : {};
   const rawOutput = record(detail) && "output" in detail ? readText(detail.output) : undefined;

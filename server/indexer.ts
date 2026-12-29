@@ -12,13 +12,14 @@ import {
   mapWithConcurrency,
   resolveWorkspace,
 } from "./census";
+import { segmentCjk } from "./fts-query";
 import { type IndexHandle, type IndexUnavailableReason, META_COLUMNS, closeIndex, openIndex } from "./index-db";
 import { PARSE_CAP, classifyLine, isInjectedUserText } from "./snippets";
-import { type TranscriptFile, resolveTranscripts } from "./transcripts";
+import { type TranscriptFile, resolveTranscripts, setIndexedFiles } from "./transcripts";
 
 /**
  * Keeps the search index in step with the transcripts. It runs only when asked: when the history
- * surface loads or refreshes its census, and when a ranked search finds the index stale. There
+ * surface loads or refreshes its census, and when a ranked search needs an incremental catch-up. There
  * is no watcher and no timer while nothing is looking.
  *
  * Transcripts are append-only JSONL, so each file remembers how many bytes were consumed and a
@@ -86,6 +87,10 @@ interface Statements {
   finishFile: StatementSync;
   failFile: StatementSync;
   deleteChunksOfFile: StatementSync;
+  deleteLinesOfFile: StatementSync;
+  deleteLineRowsOfFile: StatementSync;
+  insertLineRow: StatementSync;
+  insertLine: StatementSync;
   deleteFile: StatementSync;
   insertChunk: StatementSync;
   selectAgentHash: StatementSync;
@@ -106,6 +111,13 @@ interface PendingChunk {
   ts: string | null;
 }
 
+interface PendingLine {
+  text: string;
+  line: number;
+  offset: number;
+  length: number;
+}
+
 let handle: IndexHandle | null = null;
 let statements: Statements | null = null;
 let opened = false;
@@ -117,6 +129,7 @@ let rerunRequested = false;
 let stopping = false;
 let timer: NodeJS.Timeout | null = null;
 let lastRunStartedAt = 0;
+let lastRunFinishedAt = 0;
 let lastRunAt: string | null = null;
 let lastError: string | null = null;
 /** No run has answered the latest request yet. */
@@ -143,6 +156,10 @@ function prepare(db: IndexHandle["db"]): Statements {
     ),
     failFile: db.prepare("UPDATE files SET error = ? WHERE id = ?"),
     deleteChunksOfFile: db.prepare("DELETE FROM chunks WHERE file_id = ?"),
+    deleteLinesOfFile: db.prepare("DELETE FROM lines WHERE rowid IN (SELECT id FROM line_rows WHERE file_id = ?)"),
+    deleteLineRowsOfFile: db.prepare("DELETE FROM line_rows WHERE file_id = ?"),
+    insertLineRow: db.prepare("INSERT INTO line_rows (file_id, line, byte_offset, byte_length) VALUES (?, ?, ?, ?)"),
+    insertLine: db.prepare("INSERT INTO lines (rowid, text) VALUES (?, ?)"),
     deleteFile: db.prepare("DELETE FROM files WHERE id = ?"),
     insertChunk: db.prepare("INSERT INTO chunks (text, agent_id, file_id, line, role, ts) VALUES (?, ?, ?, ?, ?, ?)"),
     selectAgentHash: db.prepare("SELECT meta_hash FROM agents WHERE id = ?"),
@@ -153,7 +170,8 @@ function prepare(db: IndexHandle["db"]): Statements {
     ),
     selectAgents: db.prepare("SELECT id FROM agents"),
     deleteAgent: db.prepare("DELETE FROM agents WHERE id = ?"),
-    countChunks: db.prepare("SELECT COUNT(*) AS count FROM chunks"),
+    // Counting the FTS table scans all of it; each file already knows how many chunks it holds.
+    countChunks: db.prepare("SELECT COALESCE(SUM(chunk_count), 0) AS count FROM files"),
     fileTotals: db.prepare(
       "SELECT COUNT(*) AS total, SUM(CASE WHEN indexed_at IS NOT NULL AND error IS NULL THEN 1 ELSE 0 END) AS done FROM files",
     ),
@@ -172,6 +190,7 @@ export function getIndexHandle(): IndexHandle | null {
     handle = result.handle;
     statements = prepare(handle.db);
     try {
+      rememberIndexedFiles(statements);
       refreshCounters();
     } catch (error) {
       console.warn(`${LOG_PREFIX} could not read the search index totals: ${describe(error)}`);
@@ -220,6 +239,52 @@ export function markIndexStale(): void {
   stale = true;
 }
 
+/**
+ * Asks for a sync when the index is already marked stale or the throttle interval has elapsed since
+ * the last run finished. Calls inside the cooldown window stay quiet so repeated queries do not
+ * flip `stale` back to true or schedule an unnecessary deferred run.
+ */
+export function syncIfDue(reason: string, options: { open?: boolean } = {}): boolean {
+  if (stopping) return false;
+  if (options.open === false && !opened) return false;
+  if (!opened) getIndexHandle();
+  if (!handle) return false;
+  if (stale) {
+    requestSync(reason);
+    return true;
+  }
+  if (running || Date.now() - lastRunFinishedAt < MIN_INTERVAL_MS) return false;
+  requestSync(reason);
+  return true;
+}
+
+/**
+ * Waits briefly for an active sync run to finish, so a ranked search that triggered an incremental
+ * catch-up can answer from the updated rows on the first try without blocking on large rebuilds.
+ */
+export async function waitForSync(timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  const current = running;
+  if (!current || timeoutMs <= 0 || signal?.aborted) return;
+  let timerId: NodeJS.Timeout | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    await Promise.race([
+      current,
+      new Promise<void>((resolve) => {
+        timerId = setTimeout(resolve, timeoutMs);
+        timerId.unref();
+        if (signal) {
+          onAbort = resolve;
+          signal.addEventListener("abort", resolve, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timerId) clearTimeout(timerId);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /** Asks for a sync; coalesced with a run in progress and throttled to one per interval. */
 export function requestSync(reason: string): void {
   if (stopping) return;
@@ -250,7 +315,8 @@ export function requestSync(reason: string): void {
     .finally(() => {
       running = null;
       state = handle ? "idle" : "unavailable";
-      lastRunAt = new Date().toISOString();
+      lastRunFinishedAt = Date.now();
+      lastRunAt = new Date(lastRunFinishedAt).toISOString();
       if (rerunRequested && !stopping) {
         rerunRequested = false;
         requestSync("rerun");
@@ -282,6 +348,9 @@ async function runOnce(reason: string): Promise<void> {
 
   const census = await loadCensusRecords({ includeHelpers: true });
   if (stopping) return;
+  if (census.agents.length === 0 && (sql.selectFiles.get() || sql.selectAgents.get())) {
+    throw new Error("Paseo listed no sessions, so the search index was left as it is.");
+  }
   const lookup = buildWorkspaceLookup(census.workspaces);
   const projects = new Map(census.projects.map((project) => [project.projectId, project]));
   const agentIds = new Set<string>();
@@ -301,7 +370,7 @@ async function runOnce(reason: string): Promise<void> {
   for (const { agent, files } of resolutions) {
     for (const file of files) {
       if (planned.has(file.path)) continue;
-      planned.set(file.path, { path: file.path, kind: file.kind, rewritten: file.rewritten === true, agentId: agent.id, provider: agent.provider });
+      planned.set(file.path, { path: file.path, kind: file.kind, rewritten: file.rewritten === true, agentId: agent.id, provider: file.provider });
     }
   }
 
@@ -338,6 +407,8 @@ async function runOnce(reason: string): Promise<void> {
     jobs.push({ file, row, size, mtimeMs, headHash, rebuild });
   }
   rows.clear();
+  // The newest transcripts are the likeliest to be searched for, so a first build covers them first.
+  jobs.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   state = "indexing";
   counters.totalFiles = planned.size;
@@ -361,15 +432,25 @@ async function runOnce(reason: string): Promise<void> {
   if (stopping) return;
 
   state = "housekeeping";
+  // A session missing from the list is not proof that it was deleted: Paseo leaves some out (a chat
+  // without a project) and hides the files of one whose provider is off. Searches only query listed
+  // sessions, so its text can stay until the transcript itself is gone.
+  const resolvedProviders = new Map(resolutions.filter(({ agent, files }) => files.some((file) => file.provider === agent.provider)).map(({ agent }) => [agent.id, agent.provider]));
+  const unplanned = (sql.selectFiles.all() as unknown as FileRow[]).filter((row) => !planned.has(row.path));
+  const removable = await mapWithConcurrency(unplanned, RESOLVE_CONCURRENCY, async (row) =>
+    // The chat went on in another session of the same provider.
+    resolvedProviders.get(row.agent_id) === row.provider || await isGone(row.path));
+  if (stopping) return;
   db.exec("BEGIN");
   try {
-    for (const row of sql.selectFiles.all() as unknown as FileRow[]) {
-      if (planned.has(row.path)) continue;
-      sql.deleteChunksOfFile.run(row.id);
+    for (const [index, row] of unplanned.entries()) {
+      if (!removable[index]) continue;
+      deleteRowsOfFile(sql, row.id);
       sql.deleteFile.run(row.id);
     }
+    const withFiles = new Set((sql.selectFiles.all() as unknown as FileRow[]).map((row) => row.agent_id));
     for (const entry of sql.selectAgents.all() as unknown as { id: string }[]) {
-      if (agentIds.has(entry.id)) continue;
+      if (agentIds.has(entry.id) || withFiles.has(entry.id)) continue;
       sql.deleteMeta.run(entry.id);
       sql.deleteAgent.run(entry.id);
     }
@@ -378,12 +459,38 @@ async function runOnce(reason: string): Promise<void> {
     db.exec("ROLLBACK");
     throw error;
   }
+  rememberIndexedFiles(sql);
   refreshCounters();
   if (jobs.length > 0) {
     console.log(
       `${LOG_PREFIX} index sync (${reason}): ${touched} of ${jobs.length} files updated, ${counters.chunks} messages indexed, ${Date.now() - startedAt} ms`,
     );
   }
+}
+
+async function isGone(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
+/** The daemon names only the session a chat is on now; the index still knows the files before it. */
+function rememberIndexedFiles(sql: Statements): void {
+  setIndexedFiles((sql.selectFiles.all() as unknown as FileRow[]).map((row) => ({
+    agentId: row.agent_id,
+    path: row.path,
+    kind: row.kind === "subagent" ? "subagent" : "main",
+    provider: row.provider,
+  })));
+}
+
+function deleteRowsOfFile(sql: Statements, fileId: number): void {
+  sql.deleteChunksOfFile.run(fileId);
+  sql.deleteLinesOfFile.run(fileId);
+  sql.deleteLineRowsOfFile.run(fileId);
 }
 
 function metadataDocument(
@@ -401,7 +508,7 @@ function metadataDocument(
     branch: workspace?.branch ?? "",
     labels: (workspace?.labels ?? []).join(" "),
     path: [...paths].join(" "),
-    model: agent.config?.model ?? agent.runtimeInfo?.model ?? "",
+    model: agent.model ?? "",
     provider: agent.provider,
   };
 }
@@ -409,7 +516,7 @@ function metadataDocument(
 function upsertMetadata(agent: AgentRecord, workspace: WorkspaceRecord | null, project: ProjectRecord | null): void {
   if (!handle || !statements) return;
   const doc = metadataDocument(agent, workspace, project);
-  const values = META_COLUMNS.map((column) => doc[column]);
+  const values = META_COLUMNS.map((column) => segmentCjk(doc[column]));
   const hash = createHash("sha1").update(JSON.stringify(values)).digest("hex");
   const existing = statements.selectAgentHash.get(agent.id) as { meta_hash: string } | undefined;
   if (existing?.meta_hash === hash) return;
@@ -467,7 +574,7 @@ async function indexFile(job: Job): Promise<void> {
   if (job.rebuild) {
     db.exec("BEGIN");
     try {
-      sql.deleteChunksOfFile.run(row.id);
+      deleteRowsOfFile(sql, row.id);
       sql.resetFile.run(row.id);
       db.exec("COMMIT");
     } catch (error) {
@@ -484,15 +591,21 @@ async function indexFile(job: Job): Promise<void> {
   let chunkCount = row.chunk_count;
   const ring: string[] = [];
   let batch: PendingChunk[] = [];
+  let lineBatch: PendingLine[] = [];
   let batchBytes = 0;
   let batchLines = 0;
   let batchStartedAt = Date.now();
 
   const insertBatch = () => {
     for (const chunk of batch) {
-      sql.insertChunk.run(chunk.text, file.agentId, row.id, chunk.line, chunk.role, chunk.ts);
+      sql.insertChunk.run(segmentCjk(chunk.text), file.agentId, row.id, chunk.line, chunk.role, chunk.ts);
     }
     batch = [];
+    for (const entry of lineBatch) {
+      const { lastInsertRowid } = sql.insertLineRow.run(row.id, entry.line, entry.offset, entry.length);
+      sql.insertLine.run(lastInsertRowid, segmentCjk(entry.text));
+    }
+    lineBatch = [];
     batchBytes = 0;
     batchLines = 0;
     batchStartedAt = Date.now();
@@ -510,13 +623,16 @@ async function indexFile(job: Job): Promise<void> {
     }
   };
 
-  const handleLine = (raw: Buffer, lineNumber: number) => {
+  const handleLine = (raw: Buffer, lineNumber: number, lineOffset: number) => {
     const line = raw.toString("utf8");
     if (!mightHoldMessage(line, file.provider)) return;
     const extracted = classifyLine(line, file.provider);
-    if (!extracted || (extracted.role !== "user" && extracted.role !== "assistant")) return;
+    if (!extracted) return;
     const text = extracted.text.trim();
     if (text.length === 0) return;
+    // Every role goes to `lines`, so an error string in a tool's output is found as fast as speech.
+    lineBatch.push({ text, line: lineNumber, offset: lineOffset, length: raw.length });
+    if (extracted.role !== "user" && extracted.role !== "assistant") return;
     // Injected context (system notes, tool manifests) is wrapped in a tag; nobody typed it.
     if (extracted.role === "user" && isInjectedUserText(file.provider, text)) return;
     const key = `${extracted.role} ${text}`;
@@ -565,7 +681,7 @@ async function indexFile(job: Job): Promise<void> {
         lineCount += 1;
         if (!dropping) {
           pending.push(view.subarray(start, newline));
-          handleLine(pending.length === 1 ? (pending[0] as Buffer) : Buffer.concat(pending), lineCount);
+          handleLine(pending.length === 1 ? (pending[0] as Buffer) : Buffer.concat(pending), lineCount, offset);
         }
         const lineBytes = pendingBytes + (newline - start) + 1;
         pending = [];

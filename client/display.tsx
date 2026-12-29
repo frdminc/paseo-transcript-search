@@ -3,6 +3,9 @@ import type { PluginClientContext, PluginSidebarItemProps, PluginSurfaceProps } 
 import { useSettings } from "@getpaseo/plugin/client";
 import { SettingsAction, SettingsCard, SettingsSection, SettingsSwitch, SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { historyQueryKey } from "./use-history";
+import { searchQueryKey } from "./use-search";
 import { ActivityIndicator, ScrollView, Text, View } from "react-native";
 import { displayFeed, displayPreferences, displayRpc } from "../shared/display";
 import { recentSearches, useRecentSearches } from "./recent";
@@ -12,7 +15,8 @@ import { sidebarVisibility } from "./sidebar-visibility";
 const listeners = new Set<(visible: boolean) => void>();
 
 /** Settings → Plugins → Transcript Search → Display. The host draws the header and scrolling. */
-function DisplaySettings({ theme }: PluginSurfaceProps) {
+function DisplaySettings({ theme, host }: PluginSurfaceProps) {
+  const queryClient = useQueryClient();
   const settings = useSettings(displayPreferences);
   const recent = useRecentSearches();
   const visible = settings.status === "ready" ? settings.values.showSidebar : undefined;
@@ -32,6 +36,15 @@ function DisplaySettings({ theme }: PluginSurfaceProps) {
     </View>
   );
 
+  const saveHelperVisibility = async (hideHelperAgents: boolean) => {
+    const saved = await settings.save({ ...settings.values, hideHelperAgents }, settings.revision);
+    if (!saved) return;
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: historyQueryKey(host.id) }),
+      queryClient.invalidateQueries({ queryKey: searchQueryKey(host.id) }),
+    ]);
+  };
+
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingVertical: 16, gap: 24 }}>
       <SettingsSection title="Where Transcript Search appears" info="⌘K (Ctrl+K) Search all session transcripts and /recall work whatever you hide here.">
@@ -49,10 +62,10 @@ function DisplaySettings({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           <SettingsSwitch
             label="Hide helper agents"
-            hint="Leave out short-lived agents that other plugins start for bookkeeping, such as Herald's summaries. They repeat the text they summarize and bury real matches."
+            hint="Hide sessions marked herald.role=summarizer, such as Herald’s summaries. Other sessions remain visible."
             value={settings.values.hideHelperAgents}
             disabled={settings.saving}
-            onValueChange={(hideHelperAgents) => void settings.save({ ...settings.values, hideHelperAgents }, settings.revision)}
+            onValueChange={(hideHelperAgents) => void saveHelperVisibility(hideHelperAgents)}
           />
         </SettingsCard>
       </SettingsSection>
