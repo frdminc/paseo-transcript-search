@@ -60,7 +60,7 @@ test("prefer indexed search and keep partial results on a literal timeout", asyn
     "./search": { runSearch: async input => {
       requests.push(input);
       return { mode: input.mode, matches: [{ agentId: "a", snippets: [] }], searchedAgents: 1,
-        outputTruncated: false, index: { stale: true }, error: input.mode === "regex" ? { code: "timeout" } : undefined };
+        outputTruncated: false, index: { stale: false, state: "indexing" }, error: input.mode === "regex" ? { code: "timeout" } : undefined };
     } },
   });
   const input = { query: "needle", scope: "host" };
@@ -70,4 +70,17 @@ test("prefer indexed search and keep partial results on a literal timeout", asyn
   assert.equal(partial.structuredContent.matches.length, 1);
   assert.equal(partial.structuredContent.outputTruncated, true);
   assert.deepEqual(requests.map(r => r.mode), ["ranked", "regex"]);
+});
+
+test("rank all batches and surface an empty timeout as an error", async () => {
+  const agents = Array.from({length:2001}, (_,i) => ({id:String(i),transcript:{searchable:true}}));
+  const { definitions } = await tools({
+    "./census": {buildCensus:async()=>({agents,projects:[],workspaces:[]})},
+    "./search": {runSearch:async ({mode,agentIds}) => mode === "ranked"
+      ? {mode,matches:[{agentId:agentIds[0],score:Number(agentIds[0]),snippets:[]}],searchedAgents:agentIds.length}
+      : {mode,matches:[],error:{code:"timeout"}}},
+  });
+  const input = {query:"needle",limit:1,scope:"host"};
+  assert.equal((await call(definitions[0],input)).structuredContent.matches[0].agentId,"2000");
+  assert.equal((await call(definitions[0],{...input,literal:true})).isError,true);
 });

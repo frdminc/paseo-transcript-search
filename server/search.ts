@@ -90,7 +90,7 @@ function emptyResult(overrides: Partial<SearchOutput> = {}): SearchOutput {
   };
 }
 
-export async function runSearch(input: SearchInput, externalSignal?: AbortSignal): Promise<SearchOutput> {
+export async function runSearch(input: SearchInput, externalSignal?: AbortSignal, deadline = Infinity): Promise<SearchOutput> {
   const key = input.clientKey ?? randomUUID();
   inflight.get(key)?.controller.abort();
   if (active >= MAX_ACTIVE) {
@@ -105,7 +105,7 @@ export async function runSearch(input: SearchInput, externalSignal?: AbortSignal
   inflight.set(key, { controller });
   active += 1;
   try {
-    return await dispatch(input, controller.signal);
+    return await dispatch(input, controller.signal, deadline);
   } finally {
     externalSignal?.removeEventListener("abort", cancel);
     active -= 1;
@@ -113,19 +113,19 @@ export async function runSearch(input: SearchInput, externalSignal?: AbortSignal
   }
 }
 
-async function dispatch(input: SearchInput, signal: AbortSignal): Promise<SearchOutput> {
+async function dispatch(input: SearchInput, signal: AbortSignal, deadline: number): Promise<SearchOutput> {
   if (input.regex || input.mode === "regex") {
-    return { ...(await execute(input, signal)), mode: "regex" };
+    return { ...(await execute(input, signal, deadline)), mode: "regex" };
   }
   const handle = getIndexHandle();
   const status = getIndexStatus();
   if (!handle) {
-    return { ...(await execute(input, signal)), mode: "regex", fallback: "no-sqlite", index: status };
+    return { ...(await execute(input, signal, deadline)), mode: "regex", fallback: "no-sqlite", index: status };
   }
   if (status.indexedFiles === 0) {
     // First open on this host: grep answers now while the index is being built.
     requestSync("search");
-    return { ...(await execute(input, signal)), mode: "regex", fallback: "index-empty", index: getIndexStatus() };
+    return { ...(await execute(input, signal, deadline)), mode: "regex", fallback: "index-empty", index: getIndexStatus() };
   }
   if (status.stale) requestSync("search");
   const records = new Map((await loadAgentRecords()).map((record) => [record.id, record] as const));
@@ -376,7 +376,7 @@ function classifyFailure(stderr: string): SearchError {
   return { code: "grep-failed", message: message || "grep failed on the daemon host." };
 }
 
-async function execute(input: SearchInput, signal: AbortSignal): Promise<SearchOutput> {
+async function execute(input: SearchInput, signal: AbortSignal, deadline: number): Promise<SearchOutput> {
   const startedAt = Date.now();
   const { targets, unsearchable, searched } = await collectTargets(input);
   if (signal.aborted) {
@@ -403,7 +403,7 @@ async function execute(input: SearchInput, signal: AbortSignal): Promise<SearchO
   const timer = setTimeout(() => {
     timedOut = true;
     stop();
-  }, TIMEOUT_MS);
+  }, Math.max(0, Math.min(TIMEOUT_MS, deadline - Date.now())));
   const combined = stopController.signal;
 
   const onHit: HitHandler = (path, lineNumber, content, clipped) => {

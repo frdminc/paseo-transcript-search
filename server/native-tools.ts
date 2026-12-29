@@ -14,6 +14,7 @@ export function contributeAgentTools(server: PluginServerContext) {
     input: z.object({ literal: z.boolean().default(false), query: z.string().min(1).max(500), scope: z.enum(["workspace", "project", "host"]).default("workspace"), limit: z.number().int().min(1).max(50).default(10) }).strict(),
     async execute({ query, scope, limit, literal }, { agent, signal }) {
       if (signal.aborted) throw new Error("Tool call cancelled.");
+      const deadline = Date.now() + 10_000;
       const census = await buildCensus();
       const workspace = census.workspaces.find(w => w.workspaceId === agent.workspaceId);
       const allowed = new Set(census.workspaces.filter(w => scope === "host" || scope === "project" && workspace?.projectId != null && w.projectId === workspace.projectId || scope === "workspace" && w.workspaceId === agent.workspaceId).map(w => w.workspaceId));
@@ -24,20 +25,29 @@ export function contributeAgentTools(server: PluginServerContext) {
       let searchedAgents = 0, truncated = false;
       for (let offset = 0; offset < selected.length; offset += MAX_SEARCH_AGENTS) {
         if (signal.aborted) throw new Error("Tool call cancelled.");
-        const result = await runSearch({ query, mode, regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal);
+        if (Date.now() >= deadline) {
+          if (!matches.length) return { text: "Search deadline reached. Narrow the scope or retry after indexing.", isError: true };
+          truncated = true;
+          warnings.add("Search deadline reached. Showing partial results.");
+          break;
+        }
+        const result = await runSearch({ query, mode, regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal, deadline);
         if (result.error && result.error.code !== "timeout") return { text: result.error.message, isError: true };
         if (result.fallback) warnings.add("Index unavailable or building. Searched for a literal phrase.");
-        if (result.mode === "ranked" && result.index?.stale) warnings.add("Index updating. Recent messages may be missing. Retry with literal in a narrower scope.");
+        if (result.mode === "ranked" && result.index && (result.index.stale || result.index.state !== "idle" || result.index.indexedFiles < result.index.totalFiles)) warnings.add("Index updating. Recent messages may be missing. Retry with literal in a narrower scope.");
         searchedAgents += result.searchedAgents;
         matches.push(...result.matches);
         truncated ||= result.outputTruncated;
         if (result.error) {
           truncated = true;
+          if (!matches.length) return { text: "Search timed out before finding any matches. Narrow the scope or retry after indexing.", isError: true };
           warnings.add("Partial results. Search timed out. Narrow the scope or retry after indexing.");
           break;
         }
-        if (matches.length >= limit) { truncated ||= matches.length > limit || offset + MAX_SEARCH_AGENTS < selected.length; break; }
+        if (mode === "regex" && matches.length >= limit) { truncated ||= matches.length > limit || offset + MAX_SEARCH_AGENTS < selected.length; break; }
       }
+      if (mode === "ranked") matches.sort((a,b) => (b.score ?? 0) - (a.score ?? 0));
+      truncated ||= matches.length > limit;
       // Session facts let the agent (and the chat row) say which conversation a hit came from.
       const sessions = sessionIndex(census);
       const described = matches.slice(0, limit).map(match => {
