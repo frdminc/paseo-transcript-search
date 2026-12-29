@@ -1,6 +1,6 @@
 {
   "name": "paseo-transcript-search",
-  "version": "1.2.2-beta.1",
+  "version": "1.2.2",
   "description": "Search active and archived Paseo session transcripts across every connected host.",
   "scripts": {
     "typecheck": "tsc --noEmit",
