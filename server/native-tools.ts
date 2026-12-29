@@ -1,6 +1,7 @@
 import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import { buildCensus } from "./census";
+import { tokenizeQuery } from "./fts-query";
 import { runSearch } from "./search";
 import { EXCERPT_MAX_RADIUS, MAX_SEARCH_AGENTS } from "../shared/contracts";
 import { registerAgentTools } from "./agent-tools";
@@ -9,23 +10,32 @@ import { messagesAsText, serverId, sessionHeading, sessionIndex } from "./sessio
 
 export function contributeAgentTools(server: PluginServerContext) {
   return registerAgentTools(server, [defineAgentTool({
-    name: "transcript_search_conversations", description: "Search active and archived conversation transcripts on this host. Defaults to this workspace; choose project or host only when broader history is needed. Returns bounded matching snippets with each session's title, workspace and line numbers; read the turns around a line with transcript_read_conversation. Never restores or starts agents.",
-    input: z.object({ query: z.string().min(1).max(500), scope: z.enum(["workspace", "project", "host"]).default("workspace"), limit: z.number().int().min(1).max(50).default(10) }).strict(),
-    async execute({ query, scope, limit }, { agent, signal }) {
+    name: "transcript_search_conversations", description: "Search active and archived conversation transcripts on this host. Indexed word search by default. Use literal for exact substrings or recently written text. Defaults to this workspace; choose project or host only when broader history is needed. Returns bounded matching snippets with each session's title, workspace and line numbers; read the turns around a line with transcript_read_conversation. Never restores or starts agents.",
+    input: z.object({ literal: z.boolean().default(false), query: z.string().min(1).max(500), scope: z.enum(["workspace", "project", "host"]).default("workspace"), limit: z.number().int().min(1).max(50).default(10) }).strict(),
+    async execute({ query, scope, limit, literal }, { agent, signal }) {
       if (signal.aborted) throw new Error("Tool call cancelled.");
       const census = await buildCensus();
       const workspace = census.workspaces.find(w => w.workspaceId === agent.workspaceId);
       const allowed = new Set(census.workspaces.filter(w => scope === "host" || scope === "project" && workspace?.projectId != null && w.projectId === workspace.projectId || scope === "workspace" && w.workspaceId === agent.workspaceId).map(w => w.workspaceId));
       const selected = census.agents.filter(a => a.transcript.searchable && (scope === "host" || a.workspaceId != null && allowed.has(a.workspaceId)));
+      const mode = literal || !tokenizeQuery(query).length ? "regex" : "ranked";
+      const warnings = new Set<string>();
       const matches = [];
       let searchedAgents = 0, truncated = false;
       for (let offset = 0; offset < selected.length; offset += MAX_SEARCH_AGENTS) {
         if (signal.aborted) throw new Error("Tool call cancelled.");
-        const result = await runSearch({ query, mode: "regex", regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal);
-        if (result.error) return { text: result.error.message, isError: true };
+        const result = await runSearch({ query, mode, regex: false, caseSensitive: false, agentIds: selected.slice(offset, offset + MAX_SEARCH_AGENTS).map(a => a.id), perAgentLimit: 3 }, signal);
+        if (result.error && result.error.code !== "timeout") return { text: result.error.message, isError: true };
+        if (result.fallback) warnings.add("Index unavailable or building. Searched for a literal phrase.");
+        if (result.mode === "ranked" && result.index?.stale) warnings.add("Index updating. Recent messages may be missing. Retry with literal in a narrower scope.");
         searchedAgents += result.searchedAgents;
         matches.push(...result.matches);
         truncated ||= result.outputTruncated;
+        if (result.error) {
+          truncated = true;
+          warnings.add("Partial results. Search timed out. Narrow the scope or retry after indexing.");
+          break;
+        }
         if (matches.length >= limit) { truncated ||= matches.length > limit || offset + MAX_SEARCH_AGENTS < selected.length; break; }
       }
       // Session facts let the agent (and the chat row) say which conversation a hit came from.
@@ -34,7 +44,7 @@ export function contributeAgentTools(server: PluginServerContext) {
         const info = sessions.get(match.agentId)?.info;
         return info ? { ...match, title: info.title, workspace: info.workspaceLine, provider: info.providerLabel, lastActivityAt: info.lastActivityAt, archived: info.archived } : match;
       });
-      const result = { query, matches: described, searchedAgents, selectedAgents: selected.length, outputTruncated: truncated, scope };
+      const result = { query, matches: described, searchedAgents, selectedAgents: selected.length, outputTruncated: truncated, warnings: [...warnings], scope };
       return { text: JSON.stringify(result), structuredContent: result };
     },
   }), defineAgentTool({

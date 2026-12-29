@@ -52,3 +52,22 @@ test("search results name each session, and the read tool returns the turns arou
   await assert.rejects(async () => definitions[1].input.parse({ agentId: "a1", radius: 99 }));
   delete process.env.PASEO_SERVER_ID;
 });
+
+test("prefer indexed search and keep partial results on a literal timeout", async () => {
+  const requests = [];
+  const { definitions } = await tools({
+    "./census": { buildCensus: async () => ({ workspaces: [], projects: [], agents: [{ id: "a", transcript: { searchable: true } }] }) },
+    "./search": { runSearch: async input => {
+      requests.push(input);
+      return { mode: input.mode, matches: [{ agentId: "a", snippets: [] }], searchedAgents: 1,
+        outputTruncated: false, index: { stale: true }, error: input.mode === "regex" ? { code: "timeout" } : undefined };
+    } },
+  });
+  const input = { query: "needle", scope: "host" };
+  const indexed = await call(definitions[0], input);
+  assert.match(indexed.structuredContent.warnings[0], /updating/);
+  const partial = await call(definitions[0], { ...input, literal: true });
+  assert.equal(partial.structuredContent.matches.length, 1);
+  assert.equal(partial.structuredContent.outputTruncated, true);
+  assert.deepEqual(requests.map(r => r.mode), ["ranked", "regex"]);
+});
