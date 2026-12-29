@@ -7,7 +7,7 @@ import { federation, hostAvailability, rpcForHost } from "./federation";
 import { pendingHistoryHosts } from "./history-load-state";
 
 /** A host whose history is missing or old, and why. */
-export interface HostIssue { id: string; label: string; kind: "offline" | "connecting" | "missing-plugin" | "failed" | "stale"; message?: string }
+export interface HostIssue { id: string; label: string; kind: "offline" | "connecting" | "missing-plugin" | "failed" | "stale" | "incomplete"; message?: string }
 
 export function describeIssue(issue: HostIssue): string {
   switch (issue.kind) {
@@ -15,6 +15,7 @@ export function describeIssue(issue: HostIssue): string {
     case "connecting": return `Can't reach ${issue.label} yet, so its sessions aren't included`;
     case "missing-plugin": return `${issue.label} doesn't have Transcript Search, so its sessions aren't included. Install it there`;
     case "stale": return `${issue.label} didn't answer; showing its sessions from the last check`;
+    case "incomplete": return `${issue.label} couldn't list its chats without a project, so they aren't included`;
     case "failed": return `${issue.label} couldn't list its sessions${issue.message ? `: ${issue.message}` : ""}`;
   }
 }
@@ -40,6 +41,7 @@ export function useHistory() {
     if (!host.ready) return [{ id: host.serverId, label: host.label, kind: "missing-plugin" }];
     const query = queries[ready.findIndex(candidate => candidate.serverId === host.serverId)];
     if (query.isError) return [{ id: host.serverId, label: host.label, kind: query.data ? "stale" : "failed", message: query.error instanceof Error ? query.error.message : undefined }];
+    if (query.data?.incomplete) return [{ id: host.serverId, label: host.label, kind: "incomplete", message: query.data.incomplete }];
     return [];
   });
   const warnings = issues.map(describeIssue);

@@ -2,7 +2,7 @@ import { registerSettingsFeed } from "./server/settings-feed/index";
 import { contributeAgentTools } from "./server/native-tools";
 import { displayFeed, displayPreferences } from "./shared/display";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { buildCensus, clearCensusCaches, loadAgentRecords, setHideHelperAgents } from "./server/census";
+import { buildCensus, clearCensusCaches, findAgentRecord, setHideHelperAgents } from "./server/census";
 import { type PaseoApi, connectDaemon, connectDaemonFromCall, disconnectDaemon } from "./server/daemon";
 import { getIndexStatus, markIndexStale, stopIndexer, syncIfDue } from "./server/indexer";
 import { abortAllSearches, runSearch } from "./server/search";
@@ -39,7 +39,7 @@ export default function contribute(server: PluginServerContext) {
   void settings.read().then((state) => { if (!pushed) applySettings(state); }, () => undefined);
   handle(hostIdentity, async () => ({ serverId: await serverId(), protocol: 1 as const }));
   handle(restoreAgent, async ({ agentId }, { paseo }) => {
-    await restoreArchivedAgent(agentId, paseo, async (id) => (await loadAgentRecords({ fresh: true })).find((record) => record.id === id));
+    await restoreArchivedAgent(agentId, paseo, (id) => findAgentRecord(id, { fresh: true }));
     return { agentId };
   });
   handle(listHistory, async () => {

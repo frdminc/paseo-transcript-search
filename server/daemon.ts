@@ -17,6 +17,13 @@ export interface DaemonRecords {
   agents: AgentEntry[];
   workspaces: WorkspaceEntry[];
   projects: ProjectEntry[];
+  /** Why chats without a project are missing from these lists; absent when they are whole. */
+  incomplete?: string;
+}
+
+/** For a chat that wasn't found: a list that lacks chats can't say it doesn't exist, so that is an error. */
+export function assertWholeList({ incomplete }: { incomplete?: string }): void {
+  if (incomplete) throw new Error(`Couldn't look up this session, try again in a moment: ${incomplete}`);
 }
 
 /** The protocol's largest page. */
@@ -87,16 +94,25 @@ function hostModules(): HostModules | null {
   return { ...load("@getpaseo/server/daemon-files"), ...load("@getpaseo/client/node"), ...load("@getpaseo/client") } as HostModules;
 }
 
+interface Connection {
+  paseo: PaseoApi;
+  close(): Promise<void>;
+}
+
 /**
- * A connection for one listing, which its caller closes. The daemon leaves chats without a project out
- * for a client that doesn't say it knows them, and the client it hands to plugins doesn't.
+ * A connection for one listing, which its caller closes, or why there is none. The daemon leaves chats
+ * without a project out for a client that doesn't say it knows them, and the client it hands to plugins
+ * doesn't. Null on a Paseo older than those chats, whose lists are whole without it.
  */
-async function openConnection(): Promise<{ paseo: PaseoApi; close(): Promise<void> } | null> {
+async function openConnection(): Promise<Connection | { failed: string } | null> {
   let client: HostClient | null = null;
   try {
     const host = hostModules();
+    if (!host) return null;
+    const instance = await host.readDaemonInstance(paseoHome());
+    if (!instance) throw new Error("Paseo's running daemon was not found.");
     // A daemon without an owner endpoint is older than chats without a project.
-    const endpoint = host && (await host.readDaemonInstance(paseoHome()))?.ownerEndpoint;
+    const endpoint = instance.ownerEndpoint;
     if (!endpoint) return null;
     client = host.createHostClient(endpoint, {
       clientId: "paseo-transcript-search",
@@ -111,21 +127,25 @@ async function openConnection(): Promise<{ paseo: PaseoApi; close(): Promise<voi
     return { paseo: host.createPaseoApi(opened), close: () => opened.close().catch(() => undefined) };
   } catch (error) {
     await client?.close().catch(() => undefined);
-    console.warn(`Transcript Search can't list chats without a project: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
+    const failed = error instanceof Error ? error.message : String(error);
+    console.warn(`Transcript Search can't list chats without a project: ${failed}`);
+    return { failed };
   }
 }
 
 /**
  * Archived and background records included. Without a connection of its own the plugin lists through
- * Paseo's: chats without a project are missing then, and the index keeps their rows.
+ * Paseo's: chats without a project are missing then, the index keeps their rows, and the records say so.
  */
 export async function readDaemonRecords(): Promise<DaemonRecords> {
-  const connection = await openConnection();
+  const opened = await openConnection();
+  const failed = opened && "failed" in opened ? opened.failed : null;
+  const connection = opened && "paseo" in opened ? opened : null;
   try {
     const paseo = connection?.paseo ?? own ?? fromCall;
     if (!paseo) throw new Error("Transcript Search is not connected to Paseo yet.");
-    return await listRecords(paseo);
+    const records = await listRecords(paseo);
+    return failed === null ? records : { ...records, incomplete: failed };
   } finally {
     await connection?.close();
   }

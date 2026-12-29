@@ -69,3 +69,12 @@ test("a grep search cut short by time returns the hits it found, marked incomple
   const empty = await call(definitions[0], { query: "boom", scope: "host" });
   assert.equal(empty.isError, true);
 });
+
+test("a list that lacks chats is never read as 'no such session' or as a complete search", async () => {
+  const census = { incomplete: "connection refused", projects: [], workspaces: [{ workspaceId: "w1", cwd: "/code/app", title: "App", archivedAt: null }], agents: [{ id: "a1", workspaceId: "w1", provider: "claude", title: "Fix", archivedAt: null, createdAt: "2026-10-01T00:00:00Z", transcript: { searchable: true } }] };
+  const { definitions } = await tools({ "./census": { buildCensus: async () => census }, "./search": { runSearch: async () => ({ matches: [], searchedAgents: 1, outputTruncated: false }) } });
+  const none = await call(definitions[0], { query: "boom", scope: "host" });
+  assert.equal(none.structuredContent.incomplete, true);
+  assert.match(none.structuredContent.note, /without a project.*connection refused/);
+  await assert.rejects(call(definitions[1], { agentId: "a2" }), /couldn't look up this session.*connection refused/i);
+});
