@@ -214,6 +214,8 @@ for (const version of ["0.22.4", "0.23.0"]) {
         await plugin.invoke("agents-history.restore-agent", { agentId: a2 });
         await assert.rejects(plugin.invoke("agents-history.restore-agent", { agentId: missing }), /no longer exists/);
         assert.deepEqual(reloaded, [a3], "only the archived one is reloaded");
+        assert.equal((await plugin.invoke("agents-history.list")).incomplete, undefined);
+        assert.match((await plugin.invoke("transcript-search.excerpt", { agentId: missing })).error, /no longer on this host/);
       });
       assert.ok(state.opened > 0);
       assert.equal(state.closed, state.opened, "no connection is left open");
@@ -222,7 +224,16 @@ for (const version of ["0.22.4", "0.23.0"]) {
       await once(version, plain, async (plugin, status) => {
         assert.equal(status.lastError, null);
         assert.deepEqual(rows(), { files: [a1, a2, a3], agents: [a1, a2, a3] });
-        assert.deepEqual((await plugin.invoke("agents-history.list")).agents.map(({ id }) => id), [a1]);
+        const history = await plugin.invoke("agents-history.list");
+        assert.deepEqual(history.agents.map(({ id }) => id), [a1]);
+        assert.match(history.incomplete ?? "", /connection refused/, "a list without them says so");
+        // A chat this list lacks may well exist: no lookup by ID may answer that it's gone.
+        const unknown = /couldn't look up this session.*connection refused/i;
+        await assert.rejects(plugin.invoke("agents-history.restore-agent", { agentId: a3 }), unknown);
+        await assert.rejects(plugin.invoke("transcript-search.excerpt", { agentId: a2 }), unknown);
+        await assert.rejects(plugin.invoke("transcript-search.attach-item", { agentId: a2 }), unknown);
+        assert.equal((await plugin.invoke("transcript-search.excerpt", { agentId: a1 })).error, undefined);
+        assert.deepEqual(reloaded, [a3]);
       });
       assert.equal(state.closed, state.opened);
     });

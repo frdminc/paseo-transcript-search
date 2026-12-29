@@ -77,7 +77,7 @@ function HostCount({ host, theme }: { host: HostSearchState; theme: Theme }) {
   return <Chip theme={theme} icon="Server" label={`${host.label} ${host.count}${host.state === "partial" ? "+" : ""}`} />;
 }
 
-const ISSUE_CHIPS: Record<HostIssue["kind"], string> = { offline: "offline", connecting: "unreachable", "missing-plugin": "not searched", failed: "failed", stale: "out of date" };
+const ISSUE_CHIPS: Record<HostIssue["kind"], string> = { offline: "offline", connecting: "unreachable", "missing-plugin": "not searched", failed: "failed", stale: "out of date", incomplete: "partly listed" };
 
 export interface NoticeProps {
   theme: Theme;
@@ -95,7 +95,7 @@ export function HostNotices({ theme, issues, failures, partial, onRetry, compact
   const toast = useToast();
   const lines = [
     // The app reconnects offline hosts itself; Retry is offered only where asking again can help.
-    ...issues.map((issue) => ({ key: `i:${issue.id}`, text: describeIssue(issue), install: issue.kind === "missing-plugin", retry: issue.kind === "failed" || issue.kind === "stale" })),
+    ...issues.map((issue) => ({ key: `i:${issue.id}`, text: describeIssue(issue), install: issue.kind === "missing-plugin", retry: issue.kind === "failed" || issue.kind === "stale" || issue.kind === "incomplete" })),
     ...failures.map((host) => ({ key: `f:${host.id}`, text: `${host.label} didn't finish searching${host.message ? `: ${host.message}` : ""}`, install: false, retry: true })),
     ...partial.map((host) => ({ key: `p:${host.id}`, text: `${host.label} had more matches than one search returns; narrow the search or add a filter`, install: false, retry: false })),
   ];

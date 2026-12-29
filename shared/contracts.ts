@@ -90,6 +90,8 @@ export const listHistory = defineRpc({
     workspaces: z.array(WorkspaceSummarySchema),
     agents: z.array(AgentSummarySchema),
     generatedAt: z.string(),
+    /** Why chats without a project are missing from this list; absent when it is whole. */
+    incomplete: z.string().optional(),
   }),
 });
 export type HistoryList = z.infer<typeof listHistory.output>;

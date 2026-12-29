@@ -8,7 +8,7 @@ import type {
   listHistory,
 } from "../shared/contracts";
 import { AGENT_STATUSES } from "../shared/contracts";
-import { type AgentEntry, type DaemonRecords, type ProjectEntry, type WorkspaceEntry, readDaemonRecords } from "./daemon";
+import { type AgentEntry, type DaemonRecords, type ProjectEntry, type WorkspaceEntry, assertWholeList, readDaemonRecords } from "./daemon";
 import { transcriptAvailability } from "./transcripts";
 
 /**
@@ -182,7 +182,7 @@ function toCensusRecords(listed: DaemonRecords): CensusRecords {
       archivedProjects.add(added);
     } else if (archivedProjects.has(project)) project.archivedAt = latest(project.archivedAt, at);
   }
-  return { workspaces: [...workspaces.values()], projects: [...projects.values()], agents: [...agents.values()] };
+  return { workspaces: [...workspaces.values()], projects: [...projects.values()], agents: [...agents.values()], ...(listed.incomplete ? { incomplete: listed.incomplete } : {}) };
 }
 
 /** Every record the daemon lists. A failed listing throws; it never turns into an empty one. */
@@ -230,10 +230,18 @@ export async function loadAgentRecords({ includeHelpers = false, fresh = false }
   return agents.filter((record) => includeHelpers || !isHiddenHelper(record));
 }
 
-/** One session, listing again when it is newer than the shared listing. */
-export async function findAgentRecord(agentId: string): Promise<AgentRecord | undefined> {
-  const find = (records: AgentRecord[]) => records.find((record) => record.id === agentId);
-  return find(await loadAgentRecords()) ?? find(await loadAgentRecords({ fresh: true }));
+/**
+ * One session, listing again when it is newer than the shared listing (`fresh` skips that listing).
+ * Undefined only when Paseo's whole list lacks it.
+ */
+export async function findAgentRecord(agentId: string, { fresh = false } = {}): Promise<AgentRecord | undefined> {
+  const find = (records: CensusRecords) => records.agents.find((record) => record.id === agentId && !isHiddenHelper(record));
+  const shared = fresh ? undefined : find(await readRecords(false));
+  if (shared) return shared;
+  const records = await readRecords(true);
+  const found = find(records);
+  if (!found) assertWholeList(records);
+  return found;
 }
 
 function normalizeCwd(cwd: string): string {
@@ -271,13 +279,15 @@ export interface CensusRecords {
   workspaces: WorkspaceRecord[];
   projects: ProjectRecord[];
   agents: AgentRecord[];
+  /** Why chats without a project are missing (`DaemonRecords.incomplete`). */
+  incomplete?: string;
 }
 
 /** The records the census and the search index are both built from. */
 export async function loadCensusRecords(options: { includeHelpers?: boolean; fresh?: boolean } = {}): Promise<CensusRecords> {
   const agents = await loadAgentRecords(options);
-  const { workspaces, projects } = await readRecords(false);
-  return { workspaces, projects, agents };
+  const { workspaces, projects, incomplete } = await readRecords(false);
+  return { workspaces, projects, agents, ...(incomplete ? { incomplete } : {}) };
 }
 
 export interface WorkspaceLookup {
@@ -309,7 +319,7 @@ export function resolveWorkspace(record: AgentRecord, lookup: WorkspaceLookup): 
 }
 
 export async function buildCensus(options: { fresh?: boolean } = {}): Promise<RpcOutput<typeof listHistory>> {
-  const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords } =
+  const { workspaces: workspaceRecords, projects: projectRecords, agents: agentRecords, incomplete } =
     await loadCensusRecords(options);
   const lookup = buildWorkspaceLookup(workspaceRecords);
 
@@ -335,5 +345,6 @@ export async function buildCensus(options: { fresh?: boolean } = {}): Promise<Rp
     workspaces: workspaceRecords.map(toWorkspaceSummary),
     agents,
     generatedAt: new Date().toISOString(),
+    ...(incomplete ? { incomplete } : {}),
   };
 }

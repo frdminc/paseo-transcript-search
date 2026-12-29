@@ -5,7 +5,7 @@ import { getIndexHandle, getIndexStatus, requestSync } from "./indexer";
 import { byActivity, isPhraseQuery, phraseSearch } from "./phrase-search";
 import { runSearch } from "./search";
 import { type AgentMatch, EXCERPT_MAX_RADIUS, MAX_SEARCH_AGENTS } from "../shared/contracts";
-import { connectDaemonFromCall } from "./daemon";
+import { assertWholeList, connectDaemonFromCall } from "./daemon";
 import { registerAgentTools } from "./agent-tools";
 import { excerptForAgent } from "./excerpt";
 import { messagesAsText, serverId, sessionHeading, sessionIndex } from "./sessions";
@@ -23,7 +23,9 @@ export function contributeAgentTools(server: PluginServerContext) {
       const selected = census.agents.filter(a => a.transcript.searchable && (scope === "host" || a.workspaceId != null && allowed.has(a.workspaceId)));
       const found = await searchSessions(query, selected.map(a => a.id), limit, signal);
       if ("error" in found) return { text: found.error, isError: true };
-      const { matches, searchedAgents, truncated, coverage } = found;
+      const { matches, searchedAgents, truncated } = found;
+      const missing = census.incomplete && `Chats without a project were not searched, because Paseo couldn't list them: ${census.incomplete}`;
+      const coverage = missing ? { ...found.coverage, incomplete: true, note: [found.coverage.note, missing].filter(Boolean).join(" ") } : found.coverage;
       // Session facts let the agent (and the chat row) say which conversation a hit came from.
       const sessions = sessionIndex(census);
       const described = matches.slice(0, limit).map(match => {
@@ -41,7 +43,10 @@ export function contributeAgentTools(server: PluginServerContext) {
       if (signal.aborted) throw new Error("Tool call cancelled.");
       const census = await buildCensus();
       const session = sessionIndex(census).get(agentId);
-      if (!session) return { text: "No session with that agentId on this host.", isError: true };
+      if (!session) {
+        assertWholeList(census);
+        return { text: "No session with that agentId on this host.", isError: true };
+      }
       const excerpt = await excerptForAgent(agentId, fileName, { lineNumber: line, radius, signal, ...(query ? { query } : {}) });
       if (excerpt.error && excerpt.messages.length === 0) return { text: excerpt.error, isError: true };
       const host = await serverId();
