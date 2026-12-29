@@ -34,11 +34,11 @@ export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = fa
   const projectsOf = () => list(join(root(), "projects", "projects.json"));
   const workspacesOf = () => list(join(root(), "projects", "workspaces.json"));
   const sized = (request) => ({ ...request, limit: Math.min(request?.limit ?? 200, pageSize) });
-  const chats = async (options) => {
+  const chats = async (options, shown = () => true) => {
         const updated = options.sort?.[0]?.key === "updated_at";
         const [records, workspaces, projects] = await Promise.all([agentRecords(root()), workspacesOf(), projectsOf()]);
         const entries = records
-          .filter((record) => !record.internal && (options.filter?.includeArchived || !record.archivedAt) && (options.filter?.includeBackground || !record.background))
+          .filter((record) => shown(record) && !record.internal && (options.filter?.includeArchived || !record.archivedAt) && (options.filter?.includeBackground || !record.background))
           .filter((record) => projectless || workspaces.find((candidate) => candidate.workspaceId === record.workspaceId)?.projectId !== null)
           .sort((a, b) => updated ? updatedAt(b).localeCompare(updatedAt(a)) || a.id.localeCompare(b.id) : a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
           .map((record) => {
@@ -50,6 +50,7 @@ export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = fa
                 model: record.config?.model ?? null, createdAt: record.createdAt, updatedAt: updatedAt(record),
                 status: record.lastStatus ?? "closed", title: record.title ?? null, labels: record.labels ?? {}, archivedAt: record.archivedAt ?? null,
                 persistence: record.providerUnavailable ? null : record.persistence ?? null,
+                ...(record.providerUnavailable ? { providerUnavailable: true } : {}),
               },
               project: workspace?.projectId === null ? null : workspace && {
                 projectKey: workspace.projectId ?? "p0", projectName: project?.customName ?? project?.displayName ?? "fixture",
@@ -61,8 +62,8 @@ export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = fa
         return page(entries, sized(options.page));
   };
   return {
-    agents: { async list(options = {}) { await before("agents", options); return chats(options); } },
-    /** The client's history request: archived chats included, and only the records of a page are read. */
+    agents: { async list(options = {}) { await before("agents", options); return chats(options, (record) => !record.providerUnavailable); } },
+    /** The client's history request: archived chats and those of a provider that isn't installed included. */
     async history(options = {}) { await before("history", options); return chats({ ...options, filter: { includeArchived: true, ...options.filter } }); },
     workspaces: {
       async list(options = {}) {

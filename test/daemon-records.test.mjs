@@ -287,6 +287,13 @@ test("after the first listing only chats that changed since are read again", () 
       assert.ok(changed.has("b-archived"), "created and archived between two listings");
       assert.equal(changed.size, ids.length + 1);
 
+      await agent("a003", { providerUnavailable: true, updatedAt: now() });
+      await agent("a004", { providerUnavailable: true, archivedAt: now(), updatedAt: now() });
+      const fewer = await listed();
+      assert.deepEqual([fewer.has("a003"), fewer.has("a004"), fewer.size], [false, false, ids.length - 1], "chats of a provider that isn't installed stay hidden");
+      await agent("a003", { updatedAt: now() });
+      assert.ok((await listed()).has("a003"), "and come back with it");
+
       // A read that fails is an error, and the next one still sees what changed meanwhile.
       for (const id of ids.slice(20, 80)) await agent(id, { updatedAt: now(), title: "Busy" });
       fail = true;

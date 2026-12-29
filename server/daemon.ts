@@ -13,7 +13,7 @@ type ListedAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][nu
 type ListedSnapshot = ListedAgent["agent"];
 /** What the plugin uses of a listed chat. The rest is dropped, with the provider credentials in `persistence.metadata`. */
 export interface AgentEntry {
-  agent: Pick<ListedSnapshot, "id" | "provider" | "cwd" | "workspaceId" | "createdAt" | "updatedAt" | "title" | "status" | "archivedAt" | "labels" | "model" | "internal"> & {
+  agent: Pick<ListedSnapshot, "id" | "provider" | "cwd" | "workspaceId" | "createdAt" | "updatedAt" | "title" | "status" | "archivedAt" | "labels" | "model" | "internal" | "providerUnavailable"> & {
     persistence: { provider: string; sessionId: string; nativeHandle?: string } | null;
   };
   project: ListedAgent["project"];
@@ -189,6 +189,7 @@ function toEntry({ agent, project }: ListedAgent): AgentEntry {
       archivedAt: agent.archivedAt,
       labels: agent.labels,
       internal: agent.internal,
+      providerUnavailable: agent.providerUnavailable,
       model: agent.model ?? agent.runtimeInfo?.model ?? null,
       persistence: persistence ? { provider: persistence.provider, sessionId: persistence.sessionId, nativeHandle: persistence.nativeHandle } : null,
     },
@@ -226,7 +227,8 @@ async function listChats(client: HostClient): Promise<AgentEntry[]> {
   const chats = new Map(before?.chats);
   for (const entry of entries) chats.set(entry.agent.id, entry);
   known = { chats, readAt, wholeAt: before?.wholeAt ?? readAt };
-  return [...chats.values()];
+  // The history request also returns chats of a provider that isn't installed; `agents.list` doesn't.
+  return [...chats.values()].filter(({ agent }) => !agent.providerUnavailable);
 }
 
 /** Without a connection of its own the plugin has only the costly list. */
