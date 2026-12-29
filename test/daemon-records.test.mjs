@@ -123,7 +123,8 @@ async function insidePaseo(root, connect, run, { ownerEndpoint = "/run/owner.soc
     instance: async (home) => { assert.equal(home, process.env.PASEO_HOME); return { listen: "127.0.0.1:1", ...(ownerEndpoint ? { ownerEndpoint } : {}) }; },
     client(endpoint, options) {
       assert.equal(endpoint, "/run/owner.sock");
-      return { api: connect(options), async connect() { state.opened++; if (state.refuse) throw new Error("connection refused"); }, async close() { state.closed++; } };
+      const api = connect(options);
+      return { api, fetchAgentHistory: (request) => api.history(request), async connect() { state.opened++; if (state.refuse) throw new Error("connection refused"); }, async close() { state.closed++; } };
     },
   };
   try { await run(state); } finally { process.argv[1] = argv; delete globalThis.fakePaseo; }
@@ -245,7 +246,7 @@ for (const version of ["0.22.4", "0.23.0"]) {
     await agent("a1");
     await agent("a2");
     await once(version, fakeDaemon());
-    await insidePaseo(root, () => fakeDaemon({ before(what) { if (what === "agents") throw new Error("daemon went away"); } }), async (state) => {
+    await insidePaseo(root, () => fakeDaemon({ before(what) { if (what === "history") throw new Error("daemon went away"); } }), async (state) => {
       const status = await once(version, fakeDaemon());
       assert.match(status.lastError ?? "", /daemon went away/);
       assert.deepEqual(rows(), both);
@@ -253,6 +254,59 @@ for (const version of ["0.22.4", "0.23.0"]) {
     });
   }));
 }
+
+test("after the first listing only chats that changed since are read again", () => isolated(async ({ root, agent, paths }) => {
+  const now = () => new Date().toISOString();
+  const ids = Array.from({ length: 90 }, (_, n) => `a${String(n).padStart(3, "0")}`);
+  for (const [n, id] of ids.entries()) await agent(id, { createdAt: new Date(Date.UTC(2026, 9, 1) + n * 60_000).toISOString(), ...(n % 2 ? { archivedAt: "2026-10-03T00:00:00Z" } : {}) });
+  const requests = [];
+  let fail = false;
+  const daemon = fakeDaemon({ projectless: true, pageSize: 40, before(what, options) {
+    if (what === "agents") throw new Error("the costly list must not be used");
+    if (what !== "history") return;
+    if (fail) throw new Error("daemon went away");
+    requests.push(options);
+  } });
+  await insidePaseo(root, () => daemon, async () => {
+    const plugin = await start("0.23.0", daemon);
+    const clock = Date.now;
+    try {
+      const listed = async () => { requests.length = 0; return new Map((await plugin.invoke("agents-history.list")).agents.map((entry) => [entry.id, entry])); };
+      assert.deepEqual([...(await listed()).keys()].sort(), ids);
+      assert.deepEqual(requests.map(({ sort }) => sort[0].key), ["created_at", "created_at", "created_at"]);
+      assert.equal((await listed()).size, ids.length);
+      assert.deepEqual(requests.map(({ sort, page }) => [sort[0].key, page.limit]), [["updated_at", 50]], "nothing changed: one short page");
+
+      await agent("a000", { archivedAt: now(), updatedAt: now() });
+      await agent("a001", { updatedAt: now(), title: "Renamed" });
+      await agent("b-archived", { createdAt: now(), updatedAt: now(), archivedAt: now() });
+      const changed = await listed();
+      assert.equal(requests.length, 1);
+      assert.ok(changed.get("a000").archivedAt, "archived since");
+      assert.deepEqual([changed.get("a001").archivedAt, changed.get("a001").title], [null, "Renamed"], "restored and renamed since");
+      assert.ok(changed.has("b-archived"), "created and archived between two listings");
+      assert.equal(changed.size, ids.length + 1);
+
+      // A read that fails is an error, and the next one still sees what changed meanwhile.
+      for (const id of ids.slice(20, 80)) await agent(id, { updatedAt: now(), title: "Busy" });
+      fail = true;
+      await assert.rejects(plugin.invoke("agents-history.list"), /daemon went away/);
+      fail = false;
+      const busy = await listed();
+      assert.equal(ids.slice(20, 80).filter((id) => busy.get(id).title === "Busy").length, 60, "more changes than one page holds");
+      assert.equal(requests.length, 2);
+
+      // Deleting a chat moves no time, so the whole list is read again now and then.
+      await rm(paths.listed("a002"));
+      Date.now = () => clock() + 11 * 60_000;
+      assert.equal((await listed()).has("a002"), false);
+      assert.equal(requests[0].sort[0].key, "created_at");
+    } finally {
+      Date.now = clock;
+      await plugin.cleanup();
+    }
+  });
+}));
 
 for (const [paseo, caps, whole] of [["a Paseo that has chats without a project", undefined, false], ["an older Paseo", {}, true]]) {
   test(`without the daemon's address the list of ${paseo} is ${whole ? "whole" : "incomplete"}`, () => isolated(async ({ root, agent }) => {

@@ -12,6 +12,8 @@ const list = async (path) => {
   try { return JSON.parse(await readFile(path, "utf8")); } catch (error) { if (error.code === "ENOENT") return []; throw error; }
 };
 
+const updatedAt = (record) => record.lastActivityAt ?? record.updatedAt ?? record.createdAt;
+
 async function agentRecords(root) {
   const records = [];
   for (const bucket of await readdir(join(root, "agents")).catch(() => [])) {
@@ -32,22 +34,20 @@ export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = fa
   const projectsOf = () => list(join(root(), "projects", "projects.json"));
   const workspacesOf = () => list(join(root(), "projects", "workspaces.json"));
   const sized = (request) => ({ ...request, limit: Math.min(request?.limit ?? 200, pageSize) });
-  return {
-    agents: {
-      async list(options = {}) {
-        await before("agents", options);
+  const chats = async (options) => {
+        const updated = options.sort?.[0]?.key === "updated_at";
         const [records, workspaces, projects] = await Promise.all([agentRecords(root()), workspacesOf(), projectsOf()]);
         const entries = records
-          .filter((record) => !record.internal && (options.filter?.includeArchived || !record.archivedAt) && (options.includeBackground || !record.background))
+          .filter((record) => !record.internal && (options.filter?.includeArchived || !record.archivedAt) && (options.filter?.includeBackground || !record.background))
           .filter((record) => projectless || workspaces.find((candidate) => candidate.workspaceId === record.workspaceId)?.projectId !== null)
-          .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+          .sort((a, b) => updated ? updatedAt(b).localeCompare(updatedAt(a)) || a.id.localeCompare(b.id) : a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
           .map((record) => {
             const workspace = workspaces.find((candidate) => candidate.workspaceId === record.workspaceId);
             const project = projects.find((candidate) => candidate.projectId === workspace?.projectId);
             return {
               agent: {
                 id: record.id, provider: record.provider, cwd: record.cwd, workspaceId: record.workspaceId,
-                model: record.config?.model ?? null, createdAt: record.createdAt, updatedAt: record.lastActivityAt ?? record.updatedAt ?? record.createdAt,
+                model: record.config?.model ?? null, createdAt: record.createdAt, updatedAt: updatedAt(record),
                 status: record.lastStatus ?? "closed", title: record.title ?? null, labels: record.labels ?? {}, archivedAt: record.archivedAt ?? null,
                 persistence: record.providerUnavailable ? null : record.persistence ?? null,
               },
@@ -59,8 +59,11 @@ export function fakeDaemon({ pageSize = 200, before = () => {}, projectless = fa
             };
           });
         return page(entries, sized(options.page));
-      },
-    },
+  };
+  return {
+    agents: { async list(options = {}) { await before("agents", options); return chats(options); } },
+    /** The client's history request: archived chats included, and only the records of a page are read. */
+    async history(options = {}) { await before("history", options); return chats({ ...options, filter: { includeArchived: true, ...options.filter } }); },
     workspaces: {
       async list(options = {}) {
         await before("workspaces", options);

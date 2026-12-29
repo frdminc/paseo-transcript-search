@@ -96,7 +96,7 @@ function toAgentRecord({ agent }: AgentEntry): AgentRecord {
     status: agent.status,
     archivedAt: agent.archivedAt ?? null,
     labels: agent.labels,
-    model: agent.model ?? agent.runtimeInfo?.model ?? null,
+    model: agent.model ?? null,
     persistence: persistence
       ? { provider: persistence.provider, sessionId: persistence.sessionId, nativeHandle: persistence.nativeHandle ?? null }
       : null,
