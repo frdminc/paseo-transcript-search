@@ -24,32 +24,87 @@ function escapeRegExp(value: string): string {
 }
 
 /** Unicode-aware when the engine allows it; built at runtime so an older engine never fails to load. */
-function wordChars(): { split: RegExp; test: RegExp; unicode: boolean } {
+function wordChars(): {
+  split: RegExp;
+  test: RegExp;
+  unicode: boolean;
+  letter: string;
+  nonCjkLetter: string;
+  startsWithCjk: RegExp;
+  endsWithCjk: RegExp;
+} {
   try {
-    return { split: new RegExp("[^\\p{L}\\p{N}]+", "u"), test: new RegExp("[\\p{L}\\p{N}]", "u"), unicode: true };
+    const cjk = "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}]";
+    return {
+      split: new RegExp("[^\\p{L}\\p{N}]+", "u"),
+      test: new RegExp("[\\p{L}\\p{N}]", "u"),
+      unicode: true,
+      letter: "[\\p{L}\\p{N}]",
+      nonCjkLetter: `(?:(?!${cjk})[\\p{L}\\p{N}])`,
+      startsWithCjk: new RegExp(`^${cjk}`, "u"),
+      endsWithCjk: new RegExp(`${cjk}$`, "u"),
+    };
   } catch {
-    return { split: /[^A-Za-z0-9\u00C0-\uFFFF]+/, test: /[A-Za-z0-9\u00C0-\uFFFF]/, unicode: false };
+    const cjk = "[\\u3040-\\u30FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uAC00-\\uD7AF\\uF900-\\uFAFF]";
+    return {
+      split: /[^A-Za-z0-9\u00C0-\uFFFF]+/,
+      test: /[A-Za-z0-9\u00C0-\uFFFF]/,
+      unicode: false,
+      letter: "[A-Za-z0-9\\u00C0-\\uFFFF]",
+      nonCjkLetter: `(?:(?!${cjk})[A-Za-z0-9\\u00C0-\\uFFFF])`,
+      startsWithCjk: new RegExp(`^${cjk}`),
+      endsWithCjk: new RegExp(`${cjk}$`),
+    };
   }
 }
 
-interface RankedWords { words: string[]; letter: string; unicode: boolean; split: RegExp }
+interface RankedWords {
+  words: string[];
+  letter: string;
+  nonCjkLetter: string;
+  startsWithCjk: RegExp;
+  endsWithCjk: RegExp;
+  unicode: boolean;
+  split: RegExp;
+}
 
 /** The words ranked search matches on, as FTS5 tokenises them (letters and digits). */
 function rankedWords(query: string): RankedWords | null {
   const chars = wordChars();
   const words = query.split(/\s+/).map((word) => word.replace(/["*]/g, "")).filter((word) => chars.test.test(word));
   if (words.length === 0) return null;
-  return { words, letter: chars.unicode ? "[\\p{L}\\p{N}]" : "[A-Za-z0-9\\u00C0-\\uFFFF]", unicode: chars.unicode, split: chars.split };
+  return { words, ...chars };
 }
 
-/** One word at a word start, with whatever letters follow it: close to the index's stemming and last-word prefix. */
-function wordSource(word: string, { letter, split }: RankedWords): string {
-  return `${word.split(split).filter(Boolean).map(escapeRegExp).join(`(?:(?!${letter}).)+`)}${letter}*`;
+/** One word at a token start: CJK characters match anywhere without swallowing adjacent CJK text. */
+function wordSource(word: string, { letter, nonCjkLetter, startsWithCjk, endsWithCjk, split }: RankedWords): string {
+  const tokens: string[] = [];
+  for (const part of word.split(split).filter(Boolean)) {
+    let run = "";
+    for (const char of part) {
+      if (startsWithCjk.test(char)) {
+        if (run) { tokens.push(run); run = ""; }
+        tokens.push(char);
+      } else run += char;
+    }
+    if (run) tokens.push(run);
+  }
+  if (tokens.length === 0) return "(?!)";
+  const prefix = startsWithCjk.test(tokens[0]!) ? "" : `(?<!${nonCjkLetter})`;
+  const suffix = endsWithCjk.test(tokens[tokens.length - 1]!) ? "" : `${nonCjkLetter}*`;
+  const source = tokens.map((token, index) => {
+    if (index === 0) return escapeRegExp(token);
+    // FTS indexes each CJK character separately even when no separator was written. A phrase
+    // therefore accepts real spaces/punctuation here too; Latin runs still need a separator.
+    const optional = endsWithCjk.test(tokens[index - 1]!) || startsWithCjk.test(token);
+    return `(?:(?!${letter})[\\s\\S])${optional ? "*" : "+"}${escapeRegExp(token)}`;
+  }).join("");
+  return `${prefix}${source}${suffix}`;
 }
 
 function wordRegExp(sources: string[], words: string[], ranked: RankedWords, global: boolean): RegExp {
   try {
-    return new RegExp(`(?<!${ranked.letter})(?:${sources.join("|")})`, `${global ? "g" : ""}i${ranked.unicode ? "u" : ""}`);
+    return new RegExp(`(?:${sources.join("|")})`, `${global ? "g" : ""}i${ranked.unicode ? "u" : ""}`);
   } catch {
     // An engine without lookbehind still finds the words themselves.
     return new RegExp(words.map(escapeRegExp).join("|"), global ? "gi" : "i");

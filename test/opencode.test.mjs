@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fakeDaemon } from "./fake-daemon.mjs";
 import { build } from "esbuild";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
-import { mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const require = createRequire(import.meta.url);
+const cleanups = new Set();
 async function load(entry) {
   const built = await build({ entryPoints: [entry], bundle: true, write: false, platform: "node", format: "cjs", external: ["@getpaseo/plugin", "zod"] });
   const module = { exports: {} };
   new Function("require", "module", "exports", built.outputFiles[0].text)(require, module, module.exports);
+  if (module.exports.clearOpencodeCaches) cleanups.add(module.exports.clearOpencodeCaches);
   return module.exports;
 }
 
@@ -46,8 +49,8 @@ async function fixture() {
   process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
   process.env.CODEX_HOME = join(root, "codex");
   await mkdir(join(root, "data", "opencode"), { recursive: true });
-  await json(join(process.env.PASEO_HOME, "projects", "projects.json"), []);
-  await json(join(process.env.PASEO_HOME, "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "projects.json"), []);
+  await json(join(process.env.PASEO_HOME, "daemon", "projects", "workspaces.json"), [{ workspaceId: "w1", cwd: "/fixture" }]);
   const databases = [];
   const f = {
     root,
@@ -58,13 +61,15 @@ async function fixture() {
       return db;
     },
     async agent(id, sessionId) {
-      await json(join(process.env.PASEO_HOME, "agents", "bucket", `${id}.json`), {
+      await json(join(process.env.PASEO_HOME, "daemon", "agents", "bucket", `${id}.json`), {
         id, provider: "opencode", cwd: "/fixture", workspaceId: "w1", title: `${id} session`,
         createdAt: "2026-10-01T00:00:00Z", lastActivityAt: "2026-10-04T00:00:00Z", lastStatus: "idle",
         persistence: { sessionId, nativeHandle: sessionId },
       });
     },
     async close() {
+      for (const clear of cleanups) clear();
+      cleanups.clear();
       for (const db of databases) { try { db.close(); } catch {} }
       for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
       await rm(root, { recursive: true, force: true });
@@ -241,6 +246,112 @@ test("an export follows every change to the session, not only new messages", asy
   } finally { await f.close(); }
 });
 
+test("unchanged OpenCode lookups skip row scans, but WAL edits and missing exports refresh", async () => {
+  const f = await fixture();
+  const prepare = DatabaseSync.prototype.prepare;
+  let scans = 0;
+  try {
+    const db = f.database();
+    db.exec("PRAGMA journal_mode=WAL");
+    v2(db).session("ses_wal").message("ses_wal", "msg_1", 1, "user", { text: "draft" });
+    const { resolveOpencodeTranscript, clearOpencodeCaches } = await load("server/opencode.ts");
+    DatabaseSync.prototype.prepare = function (sql) {
+      if (sql.includes("FROM session_message")) scans++;
+      return prepare.call(this, sql);
+    };
+    const resolve = () => resolveOpencodeTranscript("ses_wal");
+    const path = await resolve();
+    assert.ok(scans > 0);
+    scans = 0;
+    assert.equal(await resolve(), path);
+    assert.equal(scans, 0);
+    db.prepare("UPDATE session_message SET data = ?").run(JSON.stringify({ text: "ready" }));
+    assert.deepEqual(await said(await resolve()), ["user: ready"]);
+    assert.ok(scans > 0);
+    await rm(path);
+    assert.deepEqual(await said(await resolve()), ["user: ready"]);
+    clearOpencodeCaches();
+    scans = 0;
+    assert.equal(await resolve(), path);
+    assert.ok(scans > 0, "a fresh connection cannot reuse an old data_version");
+
+    const pending = resolve();
+    clearOpencodeCaches();
+    await pending;
+    scans = 0;
+    assert.equal(await resolve(), path);
+    assert.ok(scans > 0, "a lookup in progress at cleanup cannot repopulate the watch");
+  } finally {
+    DatabaseSync.prototype.prepare = prepare;
+    await f.close();
+  }
+});
+
+test("availability checks provider-switch history without reading or exporting message rows", async () => {
+  const f = await fixture();
+  const prepare = DatabaseSync.prototype.prepare;
+  let clear, scans = 0;
+  try {
+    v2(f.database()).session("ses_current").message("ses_current", "msg_1", 1, "user", { text: "current prompt" })
+      .session("ses_previous").message("ses_previous", "msg_2", 1, "user", { text: "previous prompt" });
+    const transcripts = await load("server/transcripts.ts");
+    clear = transcripts.clearTranscriptCaches;
+    DatabaseSync.prototype.prepare = function(sql) {
+      if (/FROM session_(message|part)/.test(sql)) scans++;
+      return prepare.call(this, sql);
+    };
+    const record = { id: "switched", provider: "opencode", cwd: "/fixture", persistence: { sessionId: "ses_current" } };
+    // The half before the switch, as the search index remembers it.
+    const earlier = join(f.cacheDir, "..", "earlier.jsonl");
+    await json(earlier, { type: "user" });
+    transcripts.setIndexedFiles([{ agentId: "switched", path: earlier, kind: "main", provider: "claude" }]);
+    assert.deepEqual(await transcripts.transcriptAvailability(record), { searchable: true, fileCount: 2 });
+    assert.equal(scans, 0, "availability never scans transcript content");
+    await assert.rejects(stat(f.cacheDir));
+    const { files } = await transcripts.resolveTranscripts(record);
+    assert.equal(files.length, 2);
+    assert.ok(scans > 0, "a content consumer exports the current session");
+    assert.deepEqual(await said(files[0].path), ["user: current prompt"]);
+    assert.deepEqual([files[1].path, files[1].provider], [earlier, "claude"]);
+  } finally { DatabaseSync.prototype.prepare = prepare; clear?.(); await f.close(); }
+});
+
+test("database replacement and session deletion invalidate a verified export", { skip: process.platform === "win32" && "Windows cannot replace an open SQLite file" }, async () => {
+  const f = await fixture();
+  try {
+    const before = f.database();
+    v2(before).session("ses_replace").message("ses_replace", "msg_1", 1, "user", { text: "before replacement" });
+    const { resolveOpencodeTranscript } = await load("server/opencode.ts");
+    const resolve = () => resolveOpencodeTranscript("ses_replace");
+    assert.deepEqual(await said(await resolve()), ["user: before replacement"]);
+    const replacement = f.database("replacement.db");
+    v2(replacement).session("ses_replace").message("ses_replace", "msg_1", 1, "user", { text: "after replacement" });
+    replacement.close(); before.close();
+    await rename(join(f.root, "data/opencode/replacement.db"), join(f.root, "data/opencode/opencode.db"));
+    assert.deepEqual(await said(await resolve()), ["user: after replacement"]);
+    f.database().exec("DELETE FROM session_v2");
+    assert.equal(await resolve(), null, "a cached fingerprint cannot keep a deleted session searchable");
+  } finally { await f.close(); }
+});
+
+test("an unavailable data_version falls back to row verification", async () => {
+  const f = await fixture();
+  const prepare = DatabaseSync.prototype.prepare;
+  try {
+    const db = f.database();
+    v2(db).session("ses_fallback").message("ses_fallback", "msg_1", 1, "user", { text: "draft" });
+    const { resolveOpencodeTranscript } = await load("server/opencode.ts");
+    DatabaseSync.prototype.prepare = function(sql) {
+      if (sql === "PRAGMA data_version") throw new Error("Synthetic unavailable version probe");
+      return prepare.call(this, sql);
+    };
+    const resolve = () => resolveOpencodeTranscript("ses_fallback");
+    assert.deepEqual(await said(await resolve()), ["user: draft"]);
+    db.prepare("UPDATE session_message SET data = ?").run(JSON.stringify({ text: "ready" }));
+    assert.deepEqual(await said(await resolve()), ["user: ready"]);
+  } finally { DatabaseSync.prototype.prepare = prepare; await f.close(); }
+});
+
 test("a change to nothing searchable keeps the export file as it was", async () => {
   const f = await fixture();
   try {
@@ -321,7 +432,7 @@ test("search, previews and the index read OpenCode sessions, and a late in-place
         read: async () => ({ status: "ready", revision: "fixture", values: { showSidebar: true } }),
         subscribe() { return () => {}; },
       }; }, handle(contract, callback) { handlers.set(contract.name, { contract, callback }); } });
-      return async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), {})); };
+      return async (name, input) => { const { contract, callback } = handlers.get(name); return contract.output.parse(await callback(contract.input.parse(input), { paseo: fakeDaemon() })); };
     };
     const synced = async (invoke) => {
       for (let attempt = 0; attempt < 200; attempt++) {
@@ -339,6 +450,7 @@ test("search, previews and the index read OpenCode sessions, and a late in-place
     let invoke = await start();
     const census = await invoke("agents-history.list", {});
     assert.equal(census.agents.find((agent) => agent.id === "oc-1").transcript.searchable, true);
+    await assert.rejects(stat(f.cacheDir), "listing does not export the database");
     const literal = await invoke("agents-history.search", { query: "zebra renderer", mode: "regex", agentIds: ["oc-1"] });
     assert.deepEqual(literal.matches.map((match) => match.agentId), ["oc-1"]);
     const snippet = literal.matches[0].snippets[0];
@@ -365,7 +477,7 @@ test("search, previews and the index read OpenCode sessions, and a late in-place
     const regrep = await invoke("agents-history.search", { query: "zebra", mode: "regex", agentIds: ["oc-1"] });
     assert.deepEqual(regrep.matches, []);
 
-    // Within one running server too: resolutions are cached for 30 s, OpenCode exports are not.
+    // Within one running server too: a database commit invalidates OpenCode fingerprints immediately.
     db.prepare("UPDATE session_part SET data = ?").run(JSON.stringify({ text: "The okapi layout replaced it." }));
     const fresh = await invoke("agents-history.search", { query: "okapi", mode: "regex", agentIds: ["oc-1"] });
     assert.deepEqual(fresh.matches.map((match) => match.agentId), ["oc-1"], "a literal search sees the change at once");

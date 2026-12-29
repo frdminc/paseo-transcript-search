@@ -7,7 +7,25 @@ const MAX_TERMS = 16;
 /** Start and end of a highlighted term inside snippet()/highlight() output (SOH and STX). */
 export const MARK_START = String.fromCharCode(1);
 export const MARK_END = String.fromCharCode(2);
+/** ASCII unit separator inserted around CJK characters so FTS5 unicode61 indexes each one. */
+export const CJK_SEP = String.fromCharCode(31);
 const MARKERS = new RegExp(`[${MARK_START}${MARK_END}]`, "g");
+const HAS_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const CJK_CHARS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const ENDS_WITH_CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]$/u;
+
+/**
+ * Surrounds every CJK character with a unit separator so SQLite FTS5's `unicode61` tokenizer
+ * splits CJK runs into individual tokens while keeping Latin/digit runs and real spaces intact.
+ */
+export function segmentCjk(text: string): string {
+  if (!HAS_CJK.test(text)) return text;
+  return text.replace(CJK_CHARS, (char) => `${CJK_SEP}${char}${CJK_SEP}`);
+}
+
+export function stripCjkSeparators(text: string): string {
+  return text.includes(CJK_SEP) ? text.replaceAll(CJK_SEP, "") : text;
+}
 
 export function tokenizeQuery(query: string): string[] {
   const terms: string[] = [];
@@ -33,15 +51,20 @@ export function buildMatchExpression(
   if (terms.length === 0) return null;
   return terms
     .map((term, index) => {
-      const quoted = `"${term.replace(/"/g, '""')}"`;
+      const segmented = HAS_CJK.test(term)
+        ? segmentCjk(term).replaceAll(CJK_SEP, " ").replace(/\s+/g, " ").trim()
+        : term;
+      const quoted = `"${segmented.replace(/"/g, '""')}"`;
       const last = index === terms.length - 1;
-      return options.prefixLast && last && term.length >= 2 ? `${quoted}*` : quoted;
+      return options.prefixLast && last && term.length >= 2 && !ENDS_WITH_CJK.test(term)
+        ? `${quoted}*`
+        : quoted;
     })
     .join(` ${options.operator} `);
 }
 
 function stripMarkers(value: string): string {
-  return value.replace(MARKERS, "");
+  return stripCjkSeparators(value.replace(MARKERS, ""));
 }
 
 /** The first highlighted term becomes the bold match; other highlights fall back to plain text. */
@@ -51,7 +74,7 @@ export function splitSnippetMarkers(snippet: string): { before: string; match: s
   if (start === -1 || end === -1) return { before: stripMarkers(snippet), match: "", after: "" };
   return {
     before: stripMarkers(snippet.slice(0, start)),
-    match: snippet.slice(start + 1, end),
+    match: stripMarkers(snippet.slice(start + 1, end)),
     after: stripMarkers(snippet.slice(end + 1)),
   };
 }

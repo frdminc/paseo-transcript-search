@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { TOOL_ROW_KIND, ToolRowSchema, rowLine, toolRow, type ToolRow } from "../shared/chat";
+import { TOOL_ROW_KIND, ToolRowSchema, rowLine, toolRow, type McpTool, type ToolRow } from "../shared/chat";
 import { Marked, type Theme } from "./kit";
 import { mono, tabular, withAlpha } from "./theme";
 
@@ -76,7 +76,8 @@ export function contributeChat(client: PluginClientContext) {
       id: "transcript-search-tool-calls",
       query: { itemType: "tool_call" },
       transform({ item }) {
-        const row = toolRow(item.name, item.status, item.detail, item.error);
+        // `mcp` arrived in Paseo 0.20.3 (getpaseo/paseo#12492), after the @getpaseo/plugin types this builds against.
+        const row = toolRow(item.name, item.status, item.detail, item.error, (item as { mcp?: McpTool }).mcp);
         return row === null ? undefined : { items: [{ type: "plugin" as const, kind: TOOL_ROW_KIND, version: 1, data: row }] };
       },
     }),

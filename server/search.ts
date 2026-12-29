@@ -6,7 +6,7 @@ import type { Readable } from "node:stream";
 import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import type { AgentMatch, SearchError, Snippet, SnippetRole, searchHistory } from "../shared/contracts";
 import { type AgentRecord, loadAgentRecords } from "./census";
-import { getIndexHandle, getIndexStatus, requestSync } from "./indexer";
+import { getIndexHandle, getIndexStatus, requestSync, syncIfDue, waitForSync } from "./indexer";
 import { rankedSearch } from "./ranked-search";
 import { PARSE_CAP, type SnippetSource, buildLocator, extractSnippet } from "./snippets";
 import { type TranscriptFile, resolveTranscripts, transcriptFileName } from "./transcripts";
@@ -43,6 +43,8 @@ const PER_FILE_MAX = 20;
 const ARGV_CHUNK_BYTES = process.platform === "win32" ? 24_000 : 100_000;
 const MAX_ACTIVE = 2;
 const STDERR_CAP = 4_000;
+/** How long a ranked search waits for an active incremental sync before answering from current rows. */
+const SYNC_WAIT_MS = 1_000;
 
 const ROLE_RANK: Record<SnippetRole, number> = { user: 0, assistant: 1, tool: 2, other: 3 };
 /** A hit inside what was said beats one that only sits in the record's JSON fields, whoever said it. */
@@ -127,7 +129,8 @@ async function dispatch(input: SearchInput, signal: AbortSignal): Promise<Search
     requestSync("search");
     return { ...(await execute(input, signal)), mode: "regex", fallback: "index-empty", index: getIndexStatus() };
   }
-  if (status.stale) requestSync("search");
+  syncIfDue("search");
+  await waitForSync(SYNC_WAIT_MS, signal);
   const records = new Map((await loadAgentRecords()).map((record) => [record.id, record] as const));
   if (signal.aborted) {
     return emptyResult({ error: { code: "superseded", message: "A newer search replaced this one." } });
@@ -164,7 +167,7 @@ async function collectTargets(
     }
     searched += 1;
     for (const file of resolution.files) {
-      targets.push({ agentId: record.id, provider: record.provider, file });
+      targets.push({ agentId: record.id, provider: file.provider, file });
     }
   }
   return { targets, unsearchable, searched };
@@ -370,7 +373,7 @@ function runGrep(
 
 function classifyFailure(stderr: string): SearchError {
   const message = stderr.trim().replace(/^grep:\s*/gm, "").split("\n")[0] ?? "";
-  if (/unmatched|invalid|trailing backslash|brace|regular expression|character class|repetition/i.test(message)) {
+  if (/unmatched|invalid|trailing backslash|brace|regular expression|character class|repetition|not balanced|empty \(sub\)expression/i.test(message)) {
     return { code: "invalid-regex", message: message || "The regular expression is invalid." };
   }
   return { code: "grep-failed", message: message || "grep failed on the daemon host." };
@@ -409,6 +412,10 @@ async function execute(input: SearchInput, signal: AbortSignal): Promise<SearchO
   const onHit: HitHandler = (path, lineNumber, content, clipped) => {
     const target = byPath.get(path);
     if (!target) return;
+    const { body, source } = extractSnippet(content.toString("utf8"), target.provider, locate, clipped);
+    // Antigravity stores reasoning and injected context alongside speech. A raw JSON hit is
+    // never a conversation match, including a clipped record whose speech cannot be parsed.
+    if (target.provider === "antigravity" && source !== "text") return;
     let collector = collectors.get(target.agentId);
     if (!collector) {
       collector = { snippets: new Map(), hitCount: 0, saturated: false, perFile: new Map() };
@@ -418,7 +425,6 @@ async function execute(input: SearchInput, signal: AbortSignal): Promise<SearchO
     const fileHits = (collector.perFile.get(path) ?? 0) + 1;
     collector.perFile.set(path, fileHits);
     if (fileHits >= perFileLimit) collector.saturated = true;
-    const { body, source } = extractSnippet(content.toString("utf8"), target.provider, locate, clipped);
     const dedupeKey = `${body.role}\u0000${body.before}${body.match}${body.after}`;
     if (collector.snippets.has(dedupeKey)) return;
     collector.snippets.set(dedupeKey, {

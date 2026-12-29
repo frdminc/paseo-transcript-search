@@ -1,8 +1,10 @@
-# paseo-transcript-search
+<img src="https://raw.githubusercontent.com/tomgrin10/paseo-transcript-search/main/assets/icon.png" width="80" height="80" alt="Transcript Search icon">
+
+# Transcript Search
 
 [![npm version](https://img.shields.io/npm/v/paseo-transcript-search?style=for-the-badge&color=cb3837)](https://www.npmjs.com/package/paseo-transcript-search)
 [![npm downloads](https://img.shields.io/npm/dm/paseo-transcript-search?style=for-the-badge&color=cb3837)](https://www.npmjs.com/package/paseo-transcript-search)
-[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.14.0-8A63D2?style=for-the-badge)](https://paseo.sh)
+[![Paseo](https://img.shields.io/badge/Paseo-%E2%89%A5%200.14.0-8A63D2?style=for-the-badge)](https://paseo.sh/plugins/tomgrin10/transcript-search)
 [![License](https://img.shields.io/github/license/tomgrin10/paseo-transcript-search?style=for-the-badge&color=2563eb)](LICENSE)
 
 Find something said in any past Paseo session, on every connected host. Type a few words and see which sessions said them, with the words marked; read the match in its conversation; open the session on its own host, or attach the excerpt to the session you're in. Active and archived sessions, Claude subagents, Codex and OpenCode included.
@@ -19,8 +21,10 @@ Screenshots use synthetic sessions on two hosts, Laptop and Build server.
 Run on each host you want to search:
 
 ```sh
-paseo plugin install paseo-transcript-search
+paseo plugin install npm:paseo-transcript-search
 ```
+
+Or press Install on its [plugin page](https://paseo.sh/plugins/tomgrin10/transcript-search).
 
 ## Use
 
@@ -33,7 +37,7 @@ Open **Transcript Search** from the sidebar, choose **Search all session transcr
 - **Archived sessions ask first.** Opening one offers **Restore and open**, and says that the conversation itself is unchanged.
 - **Filters**: host, project, provider, label, date and status (active or archived). Inside the field, **Aa** matches case and **.\*** takes a regular expression. Both search for the exact text, so `webhook retry` must appear as written. Best match ranks by the index, which ignores case, so **Aa** is off under Best match, and choosing Best match turns off **.\***.
 - **Recent searches** wait under an empty field. They stay on this device.
-- **Helper agents are left out.** Sessions another plugin starts for its own bookkeeping, such as Herald's summaries, stay out of the history and the results. To include them, turn off **Hide helper agents** under **Settings → Plugins → Transcript Search → Display**.
+- **Helper agents are left out.** Sessions marked with `herald.role=summarizer`, such as Herald's summaries, stay out of history and search results. Other sessions remain visible. To include them, turn off **Hide helper agents** under **Settings → Plugins → Transcript Search → Display**.
 
 ![Typing idempotency, walking the matches with the arrow keys while the preview follows, then searching duplicate webhook and pressing Enter on the archived session it finds: the Restore this session? dialog](docs/media/transcript-search-flow.gif)
 
@@ -66,9 +70,9 @@ On a phone the filters scroll in one row and the preview opens as a sheet with t
 
 ## How it works
 
-Transcripts stay on their own hosts; only matching lines and short excerpts reach the app. Word searches, under either sort, use a SQLite FTS5 index built the first time you search. Until it is ready, or on a host without SQLite, the host's `grep` answers for the exact phrase instead, the status line says so, and results stay newest first. Case-sensitive and regex searches always use `grep` (Windows hosts need one, such as Git for Windows'), need no index and are listed newest first. When some hosts answer from the index and others from `grep`, the scores can't be compared, so the list stays newest first. Large histories are searched in batches of 2,000 sessions; timeouts and output limits are reported as incomplete results, never silently dropped. Excerpts are read from the transcript a few turns at a time, skipping lines too large to parse.
+Transcripts stay on their own hosts; only matching lines and short excerpts reach the app. Word searches, under either sort, use a SQLite FTS5 index built the first time you search. Until it is ready, or on a host without SQLite, the host's `grep` answers for the exact phrase instead, the status line says so, and results stay newest first. Case-sensitive and regex searches always use `grep` (Windows hosts need one, such as Git for Windows'), need no index and are listed newest first. When some hosts answer from the index and others from `grep`, the scores can't be compared, so the list stays newest first. A chat that switched provider part way (Paseo 0.19) is one session: both providers' transcripts are searched, and the preview opens the part that matched. Large histories are searched in batches of 2,000 sessions; timeouts and output limits are reported as incomplete results, never silently dropped. Excerpts are read from the transcript a few turns at a time, skipping lines too large to parse.
 
-OpenCode keeps its sessions in a SQLite database rather than transcript files, so each OpenCode session is exported to a JSONL file when its history is loaded, read from either OpenCode's current tables or its legacy ones. Every search checks the export against the session's stored rows and rebuilds it when anything changed, edits included; the export keeps the prompts, the assistant's replies and tool calls with their output, and leaves out reasoning and injected context.
+OpenCode keeps its sessions in a SQLite database rather than transcript files, so each OpenCode session is exported to a JSONL file when its transcript is searched, read or indexed, using either OpenCode's current tables or its legacy ones. Listing sessions only checks that they exist in the database. While the plugin is running, it reuses verified exports until SQLite reports a change. After a database write or plugin restart, it checks the stored rows again, including edits that kept the same timestamps. The export keeps the prompts, the assistant's replies and tool calls with their output, and leaves out reasoning and injected context.
 
 Antigravity conversations are read from their JSONL logs, with the subagents each conversation invoked. The word index covers what you and the agents said; the model's reasoning is never shown as something an agent said.
 
@@ -76,7 +80,9 @@ Antigravity conversations are read from their JSONL logs, with the subagents eac
 
 ## Data and access
 
-Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search reads Paseo's session records under `$PASEO_HOME` and the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
+Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search asks the Paseo daemon for its sessions, workspaces and projects, over a local connection of its own, and reads the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. By default it writes disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. `PASEO_AGENTS_HISTORY_DB` overrides the index file path. Recent searches stay in the app on your device.
+
+For Codex, the plugin reads `$PASEO_HOME/config.json` to find an absolute `agents.providers.codex.env.CODEX_HOME` path. It looks for active and archived threads there first, then checks the daemon's `CODEX_HOME` (default `~/.codex`) for older threads. If both locations contain the same thread, the provider's copy wins.
 
 ## Development
 
@@ -87,16 +93,22 @@ paseo plugin install . --id transcript-search
 paseo plugin reload transcript-search   # after changes
 ```
 
+<!-- other-plugins:start (generated from paseo-plugin-kit's other-plugins/plugins.mjs) -->
+## Other plugins
+
+| | Plugin | What it does |
+| --- | --- | --- |
+| <a href="https://paseo.sh/plugins/tomgrin10/attach-secrets"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-attach-secrets/main/assets/icon.png" width="32" height="32" alt=""></a> | [Attach Secrets](https://paseo.sh/plugins/tomgrin10/attach-secrets) | Give an agent a key or password without pasting it into the chat. |
+| <a href="https://paseo.sh/plugins/tomgrin10/defer"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-defer/main/assets/icon.png" width="32" height="32" alt=""></a> | [Defer](https://paseo.sh/plugins/tomgrin10/defer) | Send a message to an agent later: after a delay, at a set time, or when your usage resets. |
+| <a href="https://github.com/tomgrin10/paseo-dictation"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-dictation/main/assets/icon.png" width="32" height="32" alt=""></a> | [Dictation](https://github.com/tomgrin10/paseo-dictation) | Dictate with a local model, and never lose a recording. |
+| <a href="https://paseo.sh/plugins/tomgrin10/follow-up"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-follow-up/main/assets/icon.png" width="32" height="32" alt=""></a> | [Follow-up](https://paseo.sh/plugins/tomgrin10/follow-up) | Every agent, one inbox: what all your agents need from you, ranked. |
+| <a href="https://paseo.sh/plugins/tomgrin10/switcher"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-switcher/main/assets/icon.png" width="32" height="32" alt=""></a> | [Navigator](https://paseo.sh/plugins/tomgrin10/switcher) | Back and forward through the workspaces, sessions and pages you visited. |
+| <a href="https://paseo.sh/plugins/tomgrin10/send-to-paseo"><img src="https://raw.githubusercontent.com/tomgrin10/send-to-paseo/main/plugin/assets/icon.png" width="32" height="32" alt=""></a> | [Send to Paseo](https://paseo.sh/plugins/tomgrin10/send-to-paseo) | Start an agent on the GitHub or Graphite pull request you're looking at. |
+| <a href="https://paseo.sh/plugins/tomgrin10/smart-session"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-smart-session/main/assets/icon.png" width="32" height="32" alt=""></a> | [Smart Session](https://paseo.sh/plugins/tomgrin10/smart-session) | See when your plan runs out, and let agents compact themselves at a safe point. |
+| <a href="https://paseo.sh/plugins/tomgrin10/transfer"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-transfer/main/assets/icon.png" width="32" height="32" alt=""></a> | [Transfer](https://paseo.sh/plugins/tomgrin10/transfer) | Copy or move a workspace to another host, with its history and conversations. |
+| <a href="https://paseo.sh/plugins/tomgrin10/vitals"><img src="https://raw.githubusercontent.com/tomgrin10/paseo-vitals/main/assets/icon.png" width="32" height="32" alt=""></a> | [Vitals](https://paseo.sh/plugins/tomgrin10/vitals) | CPU, RAM and disk meters, and how much memory each agent uses. |
+<!-- other-plugins:end -->
+
 ## License
 
 [MIT](LICENSE). Adapted from [panrafal's agents-history](https://github.com/panrafal/paseo-plugins/tree/004c6a80c6aa8e76bb563694c3eee5c2c0b0466f/agents-history); the original attribution is preserved in the license.
-
-## Other plugins
-
-- [Defer](https://github.com/tomgrin10/paseo-defer) — Schedule messages for later delivery.
-- [Follow-up](https://github.com/tomgrin10/paseo-follow-up) — Track workspace PRs, remaining tasks and completion.
-- [Send to Paseo](https://github.com/tomgrin10/send-to-paseo) — Send GitHub and Graphite PRs to Paseo from Chrome.
-- [Smart Session](https://github.com/tomgrin10/paseo-smart-session) — Context compaction and usage insights.
-- [Transfer](https://github.com/tomgrin10/paseo-transfer) — Copy or move workspaces between hosts.
-- [Vitals](https://github.com/tomgrin10/paseo-vitals) — Host, process, agent and Docker monitoring.
-- [Workspace Switcher](https://github.com/tomgrin10/paseo-switcher) — Arc-style Ctrl+Tab between recent workspaces.

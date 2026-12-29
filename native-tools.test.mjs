@@ -4,6 +4,8 @@ import { build } from "esbuild";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 async function tools(stubs = {}, read) {
+  // No index here: these cases pin the grep path, and a real index must never open under a test.
+  stubs = { "./indexer": { getIndexHandle: () => null, getIndexStatus: () => ({}), syncIfDue() {} }, ...stubs };
   const bundle = await build({ entryPoints: ["server/native-tools.ts"], bundle: true, write: false, platform: "node", format: "cjs", packages: "external", plugins: [{ name: "fixture-services", setup(build) { build.onResolve({ filter: /^\./ }, args => Object.hasOwn(stubs, args.path) ? { path: "fixture:" + args.path, external: true } : undefined); } }] });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.outputFiles[0].text)(id => id.startsWith("fixture:") ? stubs[id.slice(8)] : require(id), module, module.exports);
@@ -51,4 +53,28 @@ test("search results name each session, and the read tool returns the turns arou
   assert.equal(unknown.isError, true);
   await assert.rejects(async () => definitions[1].input.parse({ agentId: "a1", radius: 99 }));
   delete process.env.PASEO_SERVER_ID;
+});
+
+test("a grep search cut short by time returns the hits it found, marked incomplete", async () => {
+  const census = { projects: [], workspaces: [{ workspaceId: "w1", cwd: "/code/app", title: "App", archivedAt: null }], agents: [{ id: "a1", workspaceId: "w1", provider: "claude", title: "Fix", archivedAt: null, createdAt: "2026-10-01T00:00:00Z", transcript: { searchable: true } }] };
+  const hit = { agentId: "a1", snippets: [{ file: "main", lineNumber: 2, role: "tool", before: "", match: "boom", after: "" }], truncated: false, hitCount: 1 };
+  let matches = [hit];
+  const { definitions } = await tools({ "./census": { buildCensus: async () => census }, "./search": { runSearch: async () => ({ matches, searchedAgents: 1, outputTruncated: false, error: { code: "timeout", message: "The history search took too long and was cut short." } }) } });
+  const partial = await call(definitions[0], { query: "boom", scope: "host" });
+  assert.equal(partial.isError, undefined);
+  assert.equal(partial.structuredContent.matches[0].agentId, "a1");
+  assert.equal(partial.structuredContent.incomplete, true);
+  assert.equal(partial.structuredContent.outputTruncated, true);
+  matches = [];
+  const empty = await call(definitions[0], { query: "boom", scope: "host" });
+  assert.equal(empty.isError, true);
+});
+
+test("a list that lacks chats is never read as 'no such session' or as a complete search", async () => {
+  const census = { incomplete: "connection refused", projects: [], workspaces: [{ workspaceId: "w1", cwd: "/code/app", title: "App", archivedAt: null }], agents: [{ id: "a1", workspaceId: "w1", provider: "claude", title: "Fix", archivedAt: null, createdAt: "2026-10-01T00:00:00Z", transcript: { searchable: true } }] };
+  const { definitions } = await tools({ "./census": { buildCensus: async () => census }, "./search": { runSearch: async () => ({ matches: [], searchedAgents: 1, outputTruncated: false }) } });
+  const none = await call(definitions[0], { query: "boom", scope: "host" });
+  assert.equal(none.structuredContent.incomplete, true);
+  assert.match(none.structuredContent.note, /without a project.*connection refused/);
+  await assert.rejects(call(definitions[1], { agentId: "a2" }), /couldn't look up this session.*connection refused/i);
 });

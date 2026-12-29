@@ -203,12 +203,52 @@ async function loadSearchState() {
   return (await load(resolve("client/search-state.ts"), [plugin])).useSearchState;
 }
 
+test("a completed host's transcript hits render while another host is still searching", async () => {
+  const { scopeHistory, hostKey, mergeSearch } = await load("shared/host-model.ts");
+  const useSearchState = await loadSearchState();
+  const hosts = ["dev-box", "laptop"].map(serverId => ({ serverId, label: serverId }));
+  const rows = hosts.flatMap(host => scopeHistory(host, census([agent("session", "Draft notes", 0)])).rows);
+  const result = mergeSearch([{ matches: [hit(hostKey, "dev-box", "session", 4)], searchedAgents: 1, unsearchableAgents: [], durationMs: 1, outputTruncated: false, mode: "ranked" }]);
+  globalThis.__searchFixture = {
+    history: { rows, successfulHosts: hosts, pendingHosts: [], hosts, data: { projects: [] }, issues: [] }, asked: [],
+    search: { waiting: true, matches: new Map(result.matches.map(match => [match.agentId, match])), searchedQuery: "webhook retry", result,
+      hostModes: new Map([["dev-box", "ranked"]]), failedAgentIds: new Set([hostKey("laptop", "session")]),
+      hostStates: [{ id: "dev-box", state: "done" }, { id: "laptop", state: "searching" }] },
+  };
+  try {
+    const state = useSearchState("webhook retry", NOW);
+    assert.equal(state.search.waiting, true);
+    assert.deepEqual(state.results.map(row => row.host.id), ["dev-box"], "a slow host cannot hide a completed host's body match");
+    assert.equal(state.results[0].nameMatch, false);
+    assert.equal(state.highlightFor("dev-box").query, "webhook retry");
+  } finally { delete globalThis.__searchFixture; }
+});
+
+test("pending hosts can be selected or excluded before their history arrives", async () => {
+  const { scopeHistory } = await load("shared/host-model.ts");
+  const useSearchState = await loadSearchState();
+  const alpha = { serverId: "dev-box", label: "Alpha" }, bravo = { serverId: "laptop", label: "Bravo" };
+  globalThis.__searchFixture = {
+    history: { rows: scopeHistory(alpha, census([])).rows, successfulHosts: [alpha], pendingHosts: [bravo], hosts: [alpha, bravo], data: { projects: [] }, issues: [] }, asked: [],
+    search: { waiting: false, matches: new Map(), searchedQuery: "needle", result: null, hostModes: new Map(), failedAgentIds: new Set(), hostStates: [] },
+  };
+  try {
+    const all = useSearchState("needle", NOW);
+    assert.deepEqual(all.options.hosts.map(host => host.id), [alpha.serverId, bravo.serverId], "a pending second host must not hide the Host filter");
+    assert.deepEqual(all.pendingHistoryHosts.map(host => host.label), ["Bravo"]);
+    all.setHostIds(new Set([alpha.serverId]));
+    assert.deepEqual(useSearchState("needle", NOW).pendingHistoryHosts, [], "an excluded host cannot delay a definitive result");
+    all.setHostIds(new Set([bravo.serverId]));
+    assert.deepEqual(useSearchState("needle", NOW).scopeHostLabels, ["Bravo"]);
+  } finally { delete globalThis.__searchFixture; }
+});
+
 test("the search screen asks the same engine for either sort and groups what it can rank", async () => {
   const { scopeHistory, hostKey, mergeSearch } = await load("shared/host-model.ts");
   const { EMPTY_FILTERS } = await load("shared/model.ts");
   const useSearchState = await loadSearchState();
   const hosts = [["dev-box", 0, undefined, "regex"], ["laptop", 1, 9, "ranked"]];
-  const history = { rows: [], successfulHosts: [], hosts: [], data: { projects: [] }, issues: [] };
+  const history = { rows: [], successfulHosts: [], pendingHosts: [], hosts: [], data: { projects: [] }, issues: [] };
   const answers = [];
   for (const [id, days, score, mode] of hosts) {
     history.rows.push(...scopeHistory({ serverId: id, label: id }, census([agent("session", "needle work", days)])).rows);

@@ -1,16 +1,17 @@
 import { createReadStream, type Dirent } from "node:fs";
-import { readdir, realpath, stat } from "node:fs/promises";
+import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
+import { paseoHome } from "./paseo-home";
 import type { TranscriptReason } from "../shared/contracts";
 import type { AgentRecord } from "./census";
-import { resolveOpencodeTranscript, clearOpencodeCaches } from "./opencode";
+import { opencodeTranscriptKey, resolveOpencodeTranscript, clearOpencodeCaches } from "./opencode";
 import { PARSE_CAP } from "./snippets";
 
 /**
- * Finds the conversation files a provider keeps on disk for an agent. Paseo does not persist
- * timelines itself; it replays the provider's own transcript, so that file is the only thing
- * `grep` can search.
+ * Finds the conversation files a provider keeps on disk for an agent: the session the chat is on
+ * now and, once the search index has read them, the files from before it switched provider.
+ * Each file is tagged with the provider that wrote it, because a switched chat mixes formats.
  *
  * - Claude Code: `<config>/projects/<encoded cwd>/<sessionId>.jsonl`, plus the subagent files
  *   under `<sessionId>/subagents/`. The encoding is ported from the daemon verbatim, with a
@@ -32,6 +33,8 @@ import { PARSE_CAP } from "./snippets";
 
 export interface TranscriptFile {
   path: string;
+  /** The provider that wrote this file, which decides how its lines parse. */
+  provider: string;
   kind: "main" | "subagent";
   /**
    * The file is rewritten in place rather than appended to (an export made by this plugin), so
@@ -42,6 +45,12 @@ export interface TranscriptFile {
 
 export interface TranscriptResolution {
   files: TranscriptFile[];
+  reason?: TranscriptReason;
+}
+
+/** One provider session's files, before they are tagged with the provider that wrote them. */
+interface SessionResolution {
+  files: Omit<TranscriptFile, "provider">[];
   reason?: TranscriptReason;
 }
 
@@ -56,7 +65,7 @@ const ROLLOUT_FILE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-(.+)\.jsonl$/
 interface CachedResolution {
   key: string;
   resolvedAt: number;
-  value: TranscriptResolution;
+  value: SessionResolution;
 }
 
 const resolutions = new Map<string, CachedResolution>();
@@ -71,6 +80,7 @@ let rolloutIndex: Promise<FileIndex> | null = null;
 
 export function clearTranscriptCaches(): void {
   resolutions.clear();
+  indexedFiles.clear();
   claudeIndex = null;
   rolloutIndex = null;
   antigravityScans.clear();
@@ -187,7 +197,7 @@ async function collectSubagentFiles(sessionDirectory: string): Promise<string[]>
   return files.sort();
 }
 
-async function resolveClaude(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveClaude(record: AgentRecord): Promise<SessionResolution> {
   const sessionId = record.persistence?.sessionId ?? record.persistence?.nativeHandle ?? null;
   if (!sessionId) return { files: [], reason: "no-session" };
   let main: string | null = null;
@@ -200,7 +210,7 @@ async function resolveClaude(record: AgentRecord): Promise<TranscriptResolution>
   }
   if (!main) main = (await lookupClaudeSession(sessionId))[0] ?? null;
   if (!main) return { files: [], reason: "file-missing" };
-  const files: TranscriptFile[] = [{ path: main, kind: "main" }];
+  const files: SessionResolution["files"] = [{ path: main, kind: "main" }];
   const sessionDirectory = main.slice(0, -".jsonl".length);
   for (const path of await collectSubagentFiles(sessionDirectory)) {
     files.push({ path, kind: "subagent" });
@@ -214,7 +224,15 @@ async function walkRollouts(root: string, byId: Map<string, string[]>): Promise<
   const queue = [root];
   while (queue.length > 0) {
     const directory = queue.shift() as string;
-    for (const entry of await listDirectory(directory)) {
+    let entries: Dirent[];
+    try {
+      entries = await listDirectory(directory);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EACCES" || code === "EPERM") continue;
+      throw error;
+    }
+    for (const entry of entries) {
       const path = join(directory, entry.name);
       if (entry.isDirectory()) {
         queue.push(path);
@@ -227,10 +245,30 @@ async function walkRollouts(root: string, byId: Map<string, string[]>): Promise<
   }
 }
 
+// Provider environment overrides apply to the Codex child process, not the plugin host.
+// Read only on rollout index rebuilds and never log or retain the daemon configuration.
+async function providerCodexHome(): Promise<string | null> {
+  try {
+    const config = JSON.parse((await readFile(join(paseoHome(), "config.json"), "utf8")).replace(/^\uFEFF/, ""));
+    const home = config?.agents?.providers?.codex?.env?.CODEX_HOME;
+    return typeof home === "string" && isAbsolute(home) ? resolve(home) : null;
+  } catch {
+    return null;
+  }
+}
+
 async function buildRolloutIndex(): Promise<FileIndex> {
   const byId = new Map<string, string[]>();
-  await walkRollouts(join(codexHome(), "sessions"), byId);
-  await walkRollouts(join(codexHome(), "archived_sessions"), byId);
+  const provider = await providerCodexHome();
+  const fallback = resolve(codexHome());
+  for (const home of new Set(provider ? [provider, fallback] : [fallback])) {
+    const local = new Map<string, string[]>();
+    for (const area of ["sessions", "archived_sessions"]) {
+      await walkRollouts(join(home, area), local);
+    }
+    // A migration may leave a copy of a thread in both homes. Keep the provider's copy.
+    for (const [id, paths] of local) if (!byId.has(id)) byId.set(id, paths);
+  }
   return { builtAt: Date.now(), byId };
 }
 
@@ -246,11 +284,11 @@ async function lookupRollout(threadId: string): Promise<string[]> {
   return index.byId.get(threadId) ?? [];
 }
 
-async function resolveCodex(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveCodex(record: AgentRecord): Promise<SessionResolution> {
   const threadId = record.persistence?.nativeHandle ?? record.persistence?.sessionId ?? null;
   if (!threadId) return { files: [], reason: "no-session" };
   const paths = await lookupRollout(threadId);
-  const files: TranscriptFile[] = [];
+  const files: SessionResolution["files"] = [];
   for (const path of paths) {
     if (await isFile(path)) files.push({ path, kind: "main" });
   }
@@ -264,10 +302,10 @@ async function resolveCodex(record: AgentRecord): Promise<TranscriptResolution> 
  * for one session is exported to a JSONL cache file first. The cache lives in
  * the plugin's own data directory; OpenCode's is only read.
  */
-async function resolveOpencode(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveOpencode(record: AgentRecord, listOnly = false): Promise<SessionResolution> {
   const sessionId = record.persistence?.sessionId ?? record.persistence?.nativeHandle ?? null;
   if (!sessionId) return { files: [], reason: "no-session" };
-  const path = await resolveOpencodeTranscript(sessionId);
+  const path = await (listOnly ? opencodeTranscriptKey(sessionId) : resolveOpencodeTranscript(sessionId));
   if (!path) return { files: [], reason: "file-missing" };
   return { files: [{ path, kind: "main", rewritten: true }] };
 }
@@ -279,8 +317,6 @@ const ANTIGRAVITY_SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const PLUGIN_HANDLE_PREFIX = "plugin:";
 const SUBAGENT_SPAWNED = /Created the following subagents?:/;
 const SUBAGENT_ID = /"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/gi;
-/** Stop looking for subagents in a pathological transcript. */
-const SUBAGENT_SCAN_BYTES = 256 * 1024 * 1024;
 /** A conversation's log files, the preferred one first. */
 const ANTIGRAVITY_LOGS: readonly string[] = ["transcript.jsonl", "transcript_full.jsonl"];
 
@@ -316,12 +352,12 @@ async function antigravityLog(root: string, id: string): Promise<string | null> 
 }
 
 /**
- * The name a transcript file goes by outside the host, never a path: its base name. Every Antigravity
- * conversation logs under the same name, so a subagent's is prefixed with its conversation id.
+ * Every Antigravity conversation uses the same log names, including previous sessions after a
+ * provider switch. Prefix each with its conversation id; other providers keep their base names.
  */
-export function transcriptFileName({ path, kind }: Pick<TranscriptFile, "path" | "kind">): string {
+export function transcriptFileName({ path }: Pick<TranscriptFile, "path" | "kind">): string {
   const name = basename(path);
-  if (kind !== "subagent" || !ANTIGRAVITY_LOGS.includes(name)) return name;
+  if (!ANTIGRAVITY_LOGS.includes(name)) return name;
   const [id, generated, logs] = path.split(/[\\/]/).slice(-4, -1);
   return id && generated === ".system_generated" && logs === "logs" ? `${id}/${name}` : name;
 }
@@ -389,7 +425,7 @@ async function spawnedSubagents(path: string): Promise<string[]> {
       spawning: resume?.spawning ?? false,
       ids: new Set(resume?.ids),
     };
-    const end = Math.min(info.size, SUBAGENT_SCAN_BYTES);
+    const end = info.size;
     if (scan.offset < end) {
       let position = scan.offset;
       let pending: Buffer[] = [];
@@ -430,13 +466,13 @@ async function spawnedSubagents(path: string): Promise<string[]> {
   }
 }
 
-async function resolveAntigravity(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveAntigravity(record: AgentRecord): Promise<SessionResolution> {
   const id = antigravitySessionId(record.persistence?.sessionId) ?? antigravitySessionId(record.persistence?.nativeHandle);
   if (!id) return { files: [], reason: "no-session" };
   for (const root of antigravityRoots()) {
     const main = await antigravityLog(root, id);
     if (!main) continue;
-    const files: TranscriptFile[] = [{ path: main, kind: "main" }];
+    const files: SessionResolution["files"] = [{ path: main, kind: "main" }];
     for (const subagent of await spawnedSubagents(main)) {
       if (subagent === id.toLowerCase()) continue;
       const path = await antigravityLog(root, subagent);
@@ -451,7 +487,7 @@ async function resolveAntigravity(record: AgentRecord): Promise<TranscriptResolu
 
 const FILE_HANDLE_PROVIDERS = new Set(["omp", "pi"]);
 
-async function resolveByHandle(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveByHandle(record: AgentRecord): Promise<SessionResolution> {
   const handle = record.persistence?.nativeHandle ?? null;
   const expectsFile = FILE_HANDLE_PROVIDERS.has(record.provider);
   if (!handle || !isAbsolute(handle) || !basename(handle)) {
@@ -463,7 +499,7 @@ async function resolveByHandle(record: AgentRecord): Promise<TranscriptResolutio
   return { files: [{ path: handle, kind: "main" }] };
 }
 
-async function resolveUncached(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveUncached(record: AgentRecord): Promise<SessionResolution> {
   switch (record.provider) {
     case "claude":
       return resolveClaude(record);
@@ -487,9 +523,9 @@ function resolutionKey(record: AgentRecord): string {
   ].join(" ");
 }
 
-export async function resolveTranscripts(record: AgentRecord): Promise<TranscriptResolution> {
+async function resolveSession(record: AgentRecord): Promise<SessionResolution> {
   // The export behind an OpenCode path goes stale with the database, not with the path, so each
-  // resolution refreshes it (cheap when nothing changed; `opencode.ts` caches the location).
+  // resolution checks SQLite for commits before reusing a cached fingerprint.
   if (record.provider === "opencode") return resolveOpencode(record);
   const key = resolutionKey(record);
   const cached = resolutions.get(record.id);
@@ -499,4 +535,60 @@ export async function resolveTranscripts(record: AgentRecord): Promise<Transcrip
   const value = await resolveUncached(record);
   resolutions.set(record.id, { key, resolvedAt: Date.now(), value });
   return value;
+}
+
+export interface IndexedFile {
+  agentId: string;
+  path: string;
+  kind: TranscriptFile["kind"];
+  provider: string;
+}
+
+/** What the search index has read, by session. */
+let indexedFiles = new Map<string, IndexedFile[]>();
+
+export function setIndexedFiles(files: readonly IndexedFile[]): void {
+  indexedFiles = new Map();
+  for (const file of files) {
+    const list = indexedFiles.get(file.agentId);
+    if (list) list.push(file);
+    else indexedFiles.set(file.agentId, [file]);
+  }
+}
+
+/**
+ * Paseo keeps one chat across a provider switch, but tells plugins only the session it is on now. The
+ * files the index read under another provider are the chat's earlier part, while they are on disk.
+ */
+async function filesBeforeSwitch(record: AgentRecord): Promise<TranscriptFile[]> {
+  const files: TranscriptFile[] = [];
+  const indexed = indexedFiles.get(record.id) ?? [];
+  // Under one provider only, another file is a session the chat left behind (a rewind), not a part of it.
+  if (indexed.every((file) => file.provider === record.provider)) return files;
+  for (const { path, kind, provider } of indexed) {
+    if (!(await isFile(path))) continue;
+    files.push({ path, kind, provider, ...(provider === "opencode" ? { rewritten: true } : {}) });
+  }
+  return files;
+}
+
+export async function transcriptAvailability(record: AgentRecord) {
+  const { files, reason } = await collectTranscripts(record, true);
+  return { searchable: files.length > 0, ...(reason ? { reason } : {}), fileCount: files.length };
+}
+
+export function resolveTranscripts(record: AgentRecord): Promise<TranscriptResolution> {
+  return collectTranscripts(record, false);
+}
+
+async function collectTranscripts(record: AgentRecord, listOnly: boolean): Promise<TranscriptResolution> {
+  const { files: current, reason } = listOnly && record.provider === "opencode"
+    ? await resolveOpencode(record, true)
+    : await resolveSession(record);
+  // The current session's files come first, so its main file stays the default.
+  const files: TranscriptFile[] = current.map((file) => ({ ...file, provider: record.provider }));
+  for (const file of await filesBeforeSwitch(record)) {
+    if (!files.some((known) => known.path === file.path)) files.push(file);
+  }
+  return files.length > 0 ? { files } : { files, ...(reason ? { reason } : {}) };
 }

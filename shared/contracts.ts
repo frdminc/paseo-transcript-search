@@ -10,7 +10,7 @@ export const hostIdentity = defineRpc({
 
 /**
  * Wire contracts between the surface and the plugin's daemon-side entry. The list call returns
- * the complete census the daemon keeps on disk (archived workspaces and agents included); the
+ * the complete census the daemon lists (archived workspaces and agents included); the
  * search call ranks the agents' provider transcripts through the SQLite FTS5 index (or greps
  * the raw files in regex mode) and returns a few matching snippets per agent. Nothing here can carry an agent's persistence metadata.
  */
@@ -90,6 +90,8 @@ export const listHistory = defineRpc({
     workspaces: z.array(WorkspaceSummarySchema),
     agents: z.array(AgentSummarySchema),
     generatedAt: z.string(),
+    /** Why chats without a project are missing from this list; absent when it is whole. */
+    incomplete: z.string().optional(),
   }),
 });
 export type HistoryList = z.infer<typeof listHistory.output>;
@@ -112,7 +114,7 @@ export const SnippetSchema = z.object({
   score: z.number().optional(),
   /**
    * Name of the transcript file the line is in, so a subagent line can be read in context: its base
-   * name, or `<conversationId>/<base name>` for an Antigravity subagent. Never a host path.
+   * name, or `<conversationId>/<base name>` for any Antigravity conversation. Never a host path.
    */
   fileName: z.string().optional(),
 });

@@ -1,10 +1,10 @@
 {
   "name": "paseo-transcript-search",
-  "version": "1.0.0",
-  "description": "Search text across active and archived Paseo session transcripts.",
+  "version": "1.2.3-beta.0",
+  "description": "Search active and archived Paseo session transcripts across every connected host.",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "verify": "npm run typecheck && node --test test/*.test.mjs && node --test --experimental-strip-types agent-tools.test.mjs && node --test native-tools.test.mjs && node --test scripts/release-notes.test.mjs && node --test display-feed.test.mjs && paseo-kit vendor --check settings-feed-client client/settings-feed && paseo-kit vendor --check settings-feed-server server/settings-feed"
+    "verify": "npm run typecheck && node --test test/*.test.mjs && node --test --experimental-strip-types agent-tools.test.mjs && node --test native-tools.test.mjs && node --test display-feed.test.mjs && paseo-kit vendor --check settings-feed-client client/settings-feed && paseo-kit vendor --check settings-feed-server server/settings-feed"
   },
   "devDependencies": {
     "@getpaseo/client": "0.14.0",
@@ -14,7 +14,7 @@
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
     "esbuild": "^0.28.2",
-    "paseo-plugin-kit": "github:tomgrin10/paseo-plugin-kit#v0.4.0-beta.0",
+    "paseo-plugin-kit": "github:tomgrin10/paseo-plugin-kit#v0.5.0",
     "react": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
@@ -25,6 +25,7 @@
   "type": "module",
   "files": [
     "paseo-plugin.json",
+    "OVERVIEW.md",
     "assets/",
     "index.client.tsx",
     "index.server.ts",
