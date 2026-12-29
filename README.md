@@ -80,7 +80,7 @@ Antigravity conversations are read from their JSONL logs, with the subagents eac
 
 ## Data and access
 
-Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search asks the Paseo daemon for its sessions, workspaces and projects, over a local connection of its own, and reads the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. It writes only disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. Recent searches stay in the app on your device.
+Paseo plugins run trusted, unsandboxed code on the daemon host. Transcript Search asks the Paseo daemon for its sessions, workspaces and projects, over a local connection of its own, and reads the providers' transcripts (`~/.claude/projects`, `~/.codex/sessions` and `archived_sessions`, Antigravity's `brain` logs under `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (or only `$ANTIGRAVITY_CLI_HOME`), and OpenCode's `opencode*.db` under `$OPENCODE_DATA_DIR/opencode`, `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`, or `$OPENCODE_DB`), read-only. Provider credentials in session records are dropped before anything leaves the host. By default it writes disposable caches under `$PASEO_HOME/plugin-data/agents-history/`: the search index, `search.sqlite`, and the OpenCode session exports in `opencode-cache/`. `PASEO_AGENTS_HISTORY_DB` overrides the index file path. Recent searches stay in the app on your device.
 
 For Codex, the plugin reads `$PASEO_HOME/config.json` to find an absolute `agents.providers.codex.env.CODEX_HOME` path. It looks for active and archived threads there first, then checks the daemon's `CODEX_HOME` (default `~/.codex`) for older threads. If both locations contain the same thread, the provider's copy wins.
 
@@ -93,7 +93,7 @@ paseo plugin install . --id transcript-search
 paseo plugin reload transcript-search   # after changes
 ```
 
-<!-- other-plugins:start (generated from paseo-plugin-kit's other-plugins/plugins.mjs; refresh with `npm run readme:other-plugins`) -->
+<!-- other-plugins:start (generated from paseo-plugin-kit's other-plugins/plugins.mjs) -->
 ## Other plugins
 
 | | Plugin | What it does |

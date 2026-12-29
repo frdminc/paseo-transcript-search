@@ -285,8 +285,8 @@ export interface CensusRecords {
 
 /** The records the census and the search index are both built from. */
 export async function loadCensusRecords(options: { includeHelpers?: boolean; fresh?: boolean } = {}): Promise<CensusRecords> {
-  const agents = await loadAgentRecords(options);
-  const { workspaces, projects, incomplete } = await readRecords(false);
+  const { workspaces, projects, incomplete, agents: listed } = await readRecords(options.fresh ?? false);
+  const agents = listed.filter(record => options.includeHelpers || !isHiddenHelper(record));
   return { workspaces, projects, agents, ...(incomplete ? { incomplete } : {}) };
 }
 
@@ -312,8 +312,7 @@ export function buildWorkspaceLookup(workspaces: readonly WorkspaceRecord[]): Wo
 /** The workspace an agent belongs to: by id when the record still exists, else by directory. */
 export function resolveWorkspace(record: AgentRecord, lookup: WorkspaceLookup): WorkspaceRecord | null {
   if (record.workspaceId) {
-    const byId = lookup.byId.get(record.workspaceId);
-    if (byId) return byId;
+    return lookup.byId.get(record.workspaceId) ?? null;
   }
   return lookup.byCwd.get(normalizeCwd(record.cwd)) ?? null;
 }

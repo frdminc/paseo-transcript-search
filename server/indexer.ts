@@ -552,7 +552,7 @@ async function hashHead(path: string, size: number): Promise<string> {
 function mightHoldMessage(line: string, provider: string): boolean {
   switch (provider) {
     case "claude":
-      return line.includes('"type":"user"') || line.includes('"type":"assistant"');
+      return /"type"\s*:\s*"(?:user|assistant|ai-title|last-prompt)"/.test(line);
     case "codex":
       // Codex also mirrors each message into event_msg records; response_item is the canonical one.
       return line.includes('"response_item"');

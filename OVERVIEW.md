@@ -26,8 +26,8 @@ subagents, Codex, OpenCode and Antigravity included.
 
 It never restores, starts or messages a session: restoring an archived one asks you first, and the agent tools only
 read. Transcripts stay on their own hosts; only matching lines and short excerpts reach the app, and provider
-credentials in session records are dropped before anything leaves the host. It writes only disposable caches under
-`$PASEO_HOME/plugin-data/agents-history/`.
+credentials in session records are dropped before anything leaves the host. It writes disposable caches under
+`$PASEO_HOME/plugin-data/agents-history/` by default. `PASEO_AGENTS_HISTORY_DB` overrides the index file path.
 
 ## Requirements
 

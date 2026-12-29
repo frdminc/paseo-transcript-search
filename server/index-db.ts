@@ -18,7 +18,7 @@ import { paseoHome } from "./paseo-home";
  * database at another version is deleted and rebuilt from the transcripts, which is the only way
  * a file already consumed to EOF under the old rules gets read again.
  */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 const LOG_PREFIX = "[agents-history]";
 const BUSY_TIMEOUT_MS = 5_000;
 
@@ -83,7 +83,7 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS line_rows_file ON line_rows(file_id)`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS lines USING fts5(
     text, content = '', contentless_delete = 1,
-    tokenize = 'porter unicode61'
+    tokenize = 'unicode61'
   )`,
   `CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(
     text, agent_id UNINDEXED, file_id UNINDEXED, line UNINDEXED, role UNINDEXED, ts UNINDEXED,

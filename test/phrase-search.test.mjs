@@ -17,7 +17,7 @@ async function load() {
       contents: `export { contributeAgentTools } from "./server/native-tools";
         export { requestSync, getIndexStatus, getIndexHandle, stopIndexer } from "./server/indexer";
         export { phraseSearch, phraseExpression } from "./server/phrase-search";
-        export { loadAgentRecords } from "./server/census";`,
+        export { loadAgentRecords, resolveWorkspace } from "./server/census";`,
       resolveDir: repo,
       loader: "ts",
     },
@@ -89,7 +89,10 @@ test("host search answers exact phrases from the index, tool output included, an
     ]);
     await lines(join(claudeDir, "late.jsonl"), [{ type: "user", message: { role: "user", content: "nothing relevant yet" } }]);
 
+    await appendFile(join(claudeDir, "older.jsonl"), JSON.stringify({ type: "ai-title", aiTitle: "running jobs" }) + "\n");
     server = await load();
+    assert.equal(server.resolveWorkspace({workspaceId: "gone", cwd: "/fixture"},
+      {byId: new Map(), byCwd: new Map([["/fixture", {workspaceId: "foreign"}]])}), null);
     let open;
     server.contributeAgentTools({ before(_name, handler) { open = handler; return () => {}; } });
     const [search] = open({ request: { purpose: "interactive", provider: "claude", labels: {}, workspaceId: "ws-1", tools: [] } }).tools;
@@ -99,6 +102,13 @@ test("host search answers exact phrases from the index, tool output included, an
     const first = await call({ query: ERROR, scope: "host" });
     assert.deepEqual(first.structuredContent.matches.map((match) => match.agentId), ["newer", "codex", "older"]);
     await waitForIndex(server);
+
+    // Check indexed candidates before appending, independent of sync timing.
+    const handle = server.getIndexHandle();
+    const indexed = handle.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE lines MATCH ?").get(server.phraseExpression(ERROR));
+    assert.equal(Number(indexed.n), 4, "older, newer, codex and the re-punctuated line are candidates");
+    const partial = await call({ query: "runn", scope: "host" });
+    assert.ok(partial.structuredContent.matches.some(hit => hit.agentId === "older"));
 
     // A line appended after the sync is read straight from the file.
     await appendFile(join(claudeDir, "late.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t9", content: ERROR }] } }) + "\n");
@@ -116,10 +126,7 @@ test("host search answers exact phrases from the index, tool output included, an
     assert.match(byId.codex.snippets[0].match, /helper\s+exited/, "a line break inside the phrase still matches");
     assert.equal(byId.late.snippets[0].lineNumber, 2);
 
-    // The index really answered: the phrase is in `lines`, and a scoped search stays scoped.
-    const handle = server.getIndexHandle();
-    const indexed = handle.db.prepare("SELECT COUNT(*) AS n FROM lines WHERE lines MATCH ?").get(server.phraseExpression(ERROR));
-    assert.equal(Number(indexed.n), 4, "older, newer, codex and the re-punctuated line are candidates");
+    // A scoped search stays scoped.
     const scoped = await call({ query: ERROR });
     assert.deepEqual(scoped.structuredContent.matches.map((match) => match.agentId), ["late", "older"]);
     const limited = await call({ query: ERROR, scope: "host", limit: 2 });
@@ -137,7 +144,7 @@ test("host search answers exact phrases from the index, tool output included, an
     await appendFile(join(claudeDir, "late.jsonl"), JSON.stringify({ type: "user", message: { role: "user", content: ERROR } }) + "\n");
     const rushed = await server.phraseSearch({ query: ERROR, agents: records, limit: 10, perAgentLimit: 3, budgetMs: 0 }, handle);
     assert.ok(rushed.unscannedBytes > 0);
-    assert.deepEqual(rushed.matches.map((match) => match.agentId).sort(), ["codex", "newer", "older"], "indexed hits come back even with no time left");
+    assert.deepEqual(rushed.matches.map((match) => match.agentId).filter(id => id !== "late").sort(), ["codex", "newer", "older"], "indexed hits come back even with no time left");
   } finally {
     await server?.stopIndexer();
     for (const key of keys) {

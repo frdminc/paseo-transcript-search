@@ -206,9 +206,9 @@ export async function phraseSearch(input: PhraseSearchInput, handle: IndexHandle
   let candidateCount = 0;
   let capped = false;
   const statement = db.prepare(
-    "SELECT r.file_id, r.line, r.byte_offset, r.byte_length FROM lines JOIN line_rows r ON r.id = lines.rowid WHERE lines MATCH ?",
+    "SELECT r.file_id, r.line, r.byte_offset, r.byte_length FROM lines JOIN line_rows r ON r.id = lines.rowid WHERE lines MATCH ? AND r.file_id IN (SELECT value FROM json_each(?))",
   );
-  for (const row of statement.iterate(phraseExpression(input.query)) as Iterable<CandidateRow>) {
+  for (const row of statement.iterate(phraseExpression(input.query), JSON.stringify([...filesById.keys()])) as Iterable<CandidateRow>) {
     candidateCount += 1;
     if (candidateCount > CANDIDATE_CAP) {
       capped = true;
